@@ -2,14 +2,19 @@ import argparse
 import os
 
 import torch
-import numpy as np
-
-from diffusers import EulerDiscreteScheduler
 from PIL import Image
+from safetensors.torch import load_file
 
 from .encoding import encode_for_sampling
-from .model import SINGLE_ADAPTER, load_pipeline
-from .sampler import ALL_SEGMENTS, NEGATIVE_PROMPT, adapter_weights, prior_latents
+from .io import LORA_PREFIX
+from .model import SINGLE_ADAPTER, compile_blocks, decode_latents, load_pipeline
+from .sampler import (
+    ALL_SEGMENTS,
+    NEGATIVE_PROMPT,
+    DEFAULT_GUIDANCE,
+    anchor_generate,
+    to_images,
+)
 
 ADAPTER_BASE_PATH = "./creative-lora"
 
@@ -25,20 +30,28 @@ def present_segments(adapter_path: str) -> list[str]:
 
 
 @torch.no_grad()
-def zero_adapter(unet, adapter_name: str) -> int:
+def zero_adapter(model, adapter_name: str) -> int:
     suffix = f".lora_B.{adapter_name}.weight"
     count = 0
-    for name, param in unet.named_parameters():
+    for name, param in model.named_parameters():
         if name.endswith(suffix):
             param.zero_()
             count += 1
     return count
 
 
-def load_pipe(adapter_path: str = ADAPTER_BASE_PATH):
-    pipe = load_pipeline()
+def adapter_state(adapter_path: str, source: str) -> dict:
+    if os.path.isdir(adapter_path):
+        path = os.path.join(adapter_path, f"{source}.safetensors")
+    else:
+        from huggingface_hub import hf_hub_download
 
-    pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)
+        path = hf_hub_download(adapter_path, f"{source}.safetensors")
+    return load_file(path)
+
+
+def load_pipe(adapter_path: str = ADAPTER_BASE_PATH, compile: bool = False):
+    pipe = load_pipeline()
 
     single = os.path.isfile(os.path.join(adapter_path, f"{SINGLE_ADAPTER}.safetensors"))
     present = list(ALL_SEGMENTS) if single else present_segments(adapter_path)
@@ -55,175 +68,60 @@ def load_pipe(adapter_path: str = ADAPTER_BASE_PATH):
             source = SINGLE_ADAPTER
         else:
             source = segment if segment in present else present[0]
-        pipe.load_lora_weights(
-            adapter_path,
-            weight_name=f"{source}.safetensors",
+        pipe.transformer.load_lora_adapter(
+            adapter_state(adapter_path, source),
             adapter_name=segment,
+            prefix=LORA_PREFIX.rstrip("."),
         )
         if segment not in present:
-            if not zero_adapter(pipe.unet, segment):
+            if not zero_adapter(pipe.transformer, segment):
                 raise RuntimeError(f"Could not zero the {segment} adapter")
             print(
                 f"No {segment}.safetensors in {adapter_path}: "
                 f"{segment} runs as the base model"
             )
 
+    pipe.transformer.requires_grad_(False)
+    pipe.disable_lora()
+    if compile:
+        print(f"Compiling {compile_blocks(pipe.transformer)} transformer blocks")
     return pipe
 
 
-def _encode_for_pipe(pipe, prompt):
-    return encode_for_sampling(
-        prompt,
-        NEGATIVE_PROMPT,
-        [pipe.text_encoder, pipe.text_encoder_2],
-        [pipe.tokenizer, pipe.tokenizer_2],
-        pipe.text_encoder.device,
-    )
+def encode_for_pipe(pipe, prompt, negative_prompt=NEGATIVE_PROMPT):
+    return encode_for_sampling(prompt, negative_prompt, pipe.text, pipe.device)
 
 
-def _prior(pipe, generators, batch, width, height, num_inference_steps, latent_lf):
-    pipe.scheduler.set_timesteps(num_inference_steps, device=pipe.unet.device)
-    scale = pipe.vae_scale_factor
-    return prior_latents(
-        (batch, pipe.unet.config.in_channels, height // scale, width // scale),
-        generators,
-        pipe.unet.device,
-        pipe.unet.dtype,
-        init_sigma=float(pipe.scheduler.init_noise_sigma),
-        lf=latent_lf,
-    )
-
-
-def make_segment_callback(use_lora, num_inference_steps, strength):
-    last_step = num_inference_steps - 1
-
-    def callback(pipe, step_index, timestep, callback_kwargs):  # noqa: ARG001
-        if not use_lora:
-            return callback_kwargs
-
-        if step_index + 1 == last_step:
-            pipe.set_adapters(ALL_SEGMENTS, [0.0, 0.0, 0.0])
-        else:
-            pipe.set_adapters(ALL_SEGMENTS, adapter_weights(step_index + 1, strength))
-        return callback_kwargs
-
-    return callback
-
-
-def _decode_latents(pipe, latents: torch.Tensor) -> Image.Image:
-    latents = latents.to(dtype=pipe.vae.dtype)
-    with torch.no_grad():
-        decoded = pipe.vae.decode(latents / pipe.vae.config.scaling_factor).sample
-    decoded = (decoded.float() / 2 + 0.5).clamp(0, 1)
-    arr = (decoded[0].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
-    return Image.fromarray(arr)
-
-
-def infer_batch(
+def generate(
     pipe,
     prompt,
+    seeds,
     use_lora=True,
-    num_inference_steps=30,
-    guidance_scale=7.0,
-    seed=None,
-    batch_size=3,
-    strength=1.0,
-    width=832,
-    height=1216,
-    latent_lf=1.0,
+    trace=None,
+    negative_prompt=NEGATIVE_PROMPT,
+    **settings,
 ):
-    text_emb, text_pooled, neg_emb, neg_pooled = _encode_for_pipe(pipe, prompt)
+    positive, negative, valid, _ = encode_for_pipe(pipe, prompt, negative_prompt)
 
-    text_emb = text_emb.expand(batch_size, -1, -1)
-    neg_emb = neg_emb.expand(batch_size, -1, -1)
-    text_pooled = text_pooled.expand(batch_size, -1)
-    neg_pooled = neg_pooled.expand(batch_size, -1)
+    def on_step(index, x):
+        if trace is not None and index % 2 == 0:
+            trace.append(x[:1].clone())
 
-    if use_lora:
-        pipe.enable_lora()
-        pipe.set_adapters(ALL_SEGMENTS, adapter_weights(0, strength))
-    else:
-        pipe.disable_lora()
-
-    # pyrefly: ignore [unsupported-operation]
-    seeds = [seed + i for i in range(batch_size)]
-    generators = [torch.Generator(device="cuda").manual_seed(s) for s in seeds]
-    latents = _prior(
-        pipe, generators, batch_size, width, height, num_inference_steps, latent_lf
+    return anchor_generate(
+        pipe,
+        positive,
+        negative,
+        seeds=seeds,
+        use_lora=use_lora,
+        valid=valid,
+        on_step=on_step,
+        **settings,
     )
 
-    return pipe(
-        prompt_embeds=text_emb,
-        pooled_prompt_embeds=text_pooled,
-        negative_prompt_embeds=neg_emb,
-        negative_pooled_prompt_embeds=neg_pooled,
-        width=width,
-        height=height,
-        num_inference_steps=num_inference_steps,
-        guidance_scale=guidance_scale,
-        generator=generators,
-        latents=latents,
-        callback_on_step_end=make_segment_callback(
-            use_lora, num_inference_steps, strength
-        ),
-        callback_on_step_end_tensor_inputs=["latents"],
-    ).images
 
-
-def infer_with_evolution(
-    pipe,
-    prompt,
-    use_lora=True,
-    num_inference_steps=30,
-    guidance_scale=7.0,
-    seed=None,
-    strength=1.0,
-    width=832,
-    height=1216,
-    latent_lf=1.0,
-):
-    text_emb, text_pooled, neg_emb, neg_pooled = _encode_for_pipe(pipe, prompt)
-
-    if use_lora:
-        pipe.enable_lora()
-        pipe.set_adapters(ALL_SEGMENTS, adapter_weights(0, strength))
-    else:
-        pipe.disable_lora()
-
-    captured_latents = []
-    segment_cb = make_segment_callback(use_lora, num_inference_steps, strength)
-
-    def callback(p, step_index, timestep, callback_kwargs):
-        result = segment_cb(p, step_index, timestep, callback_kwargs)
-        if step_index % 2 == 0:
-            captured_latents.append(callback_kwargs["latents"][:1].clone())
-        return result
-
-    # pyrefly: ignore [bad-argument-type]
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    latents = _prior(
-        pipe, [generator], 1, width, height, num_inference_steps, latent_lf
-    )
-
-    result = pipe(
-        prompt_embeds=text_emb,
-        pooled_prompt_embeds=text_pooled,
-        negative_prompt_embeds=neg_emb,
-        negative_pooled_prompt_embeds=neg_pooled,
-        width=width,
-        height=height,
-        num_inference_steps=num_inference_steps,
-        guidance_scale=guidance_scale,
-        generator=generator,
-        latents=latents,
-        callback_on_step_end=callback,
-        callback_on_step_end_tensor_inputs=["latents"],
-    )
-
-    final_image = result.images[0]
-    evolution_frames = [_decode_latents(pipe, lat) for lat in captured_latents]
-
-    return final_image, evolution_frames
+@torch.no_grad()
+def decode_frames(pipe, frames: list[torch.Tensor]) -> list[Image.Image]:
+    return [to_images(decode_latents(pipe.vae, frame))[0] for frame in frames]
 
 
 def make_grid(images, rows=2, cols=3):
@@ -262,62 +160,46 @@ def main():
         type=str,
         default="A woman with long, wavy pink hair is shown in profile",
     )
+    parser.add_argument("--adapter_path", type=str, default=ADAPTER_BASE_PATH)
     parser.add_argument("--output", "-o", type=str, default="output.png")
     parser.add_argument("--evolution-output", "-e", type=str, default="evolution.png")
     parser.add_argument("--steps", "-s", type=int, default=30)
     parser.add_argument("--strength", type=float, default=1.0)
-    parser.add_argument("--guidance", "-g", type=float, default=7.0)
+    parser.add_argument("--guidance", "-g", type=float, default=DEFAULT_GUIDANCE)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=1216)
-    parser.add_argument("--latent_lf", type=float, default=1.0)
+    parser.add_argument("--compile", type=int, default=0)
     args = parser.parse_args()
 
     print("Loading model...")
-    pipe = load_pipe()
+    pipe = load_pipe(args.adapter_path, compile=bool(args.compile))
 
     print(f"Generating: {args.prompt}")
-
     shared = dict(
         num_inference_steps=args.steps,
-        guidance_scale=args.guidance,
+        guidance=args.guidance,
         width=args.width,
         height=args.height,
-        latent_lf=args.latent_lf,
+        alpha=0.0,
+        sigma=0.0,
     )
+    seeds = [args.seed + i for i in range(3)]
 
-    lora_final, lora_frames = infer_with_evolution(
-        pipe,
-        args.prompt,
-        use_lora=True,
-        seed=args.seed,
-        strength=args.strength,
-        **shared,
+    lora_trace: list = []
+    base_trace: list = []
+    lora = generate(
+        pipe, args.prompt, seeds, True, lora_trace, strength=args.strength, **shared
     )
-    base_final, base_frames = infer_with_evolution(
-        pipe, args.prompt, use_lora=False, seed=args.seed, **shared
-    )
-    lora_rest = infer_batch(
-        pipe,
-        args.prompt,
-        use_lora=True,
-        seed=args.seed + 1,
-        batch_size=2,
-        strength=args.strength,
-        **shared,
-    )
-    base_rest = infer_batch(
-        pipe, args.prompt, use_lora=False, seed=args.seed + 1, batch_size=2, **shared
-    )
+    base = generate(pipe, args.prompt, seeds, False, base_trace, **shared)
 
-    grid = make_grid(
-        [lora_final] + lora_rest + [base_final] + base_rest, rows=2, cols=3
-    )
-    grid.save(args.output)
+    make_grid(lora + base, rows=2, cols=3).save(args.output)
     print(f"Saved to {args.output}")
 
-    evolution_grid = make_two_row_grid(lora_frames, base_frames)
-    evolution_grid.save(args.evolution_output)
+    evolution = make_two_row_grid(
+        decode_frames(pipe, lora_trace), decode_frames(pipe, base_trace)
+    )
+    evolution.save(args.evolution_output)
     print(f"Evolution saved to {args.evolution_output}")
 
 

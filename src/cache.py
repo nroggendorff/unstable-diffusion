@@ -9,16 +9,14 @@ from tqdm import tqdm
 
 from .dataset import CACHE_WORKERS, prepared_samples
 from .encoding import (
-    CHUNK_LENGTH,
-    MAX_CHUNKS,
-    active_chunks,
+    MAX_TOKENS,
+    _pad_tokens,
+    active_tokens,
     encode_prompt,
-    pack_chunks,
     subset_caption,
-    trim_chunks,
 )
 from .encoder.mask_builder import normalize_mask
-from .scheduler import LATENT_DC_STD, LATENT_MEAN
+from .model import DTYPE, encode_latents
 
 MASK_BLEND_ALPHA_MAX = 0.2
 
@@ -46,40 +44,22 @@ def blend_masks(
     return blended
 
 
-def stack_added_cond(items: list, device, dtype=torch.float16) -> tuple:
-    pooled = torch.cat([x["pooled"] for x in items]).to(device, dtype=dtype)
-    time_ids = torch.stack([x["time_ids"] for x in items]).to(device, dtype=dtype)
-    return pooled, time_ids
-
-
 def compact_text(text_emb, content, valid) -> dict:
-    chunks = active_chunks(valid)
+    tokens = active_tokens(valid)
     return {
-        "text_emb": trim_chunks(text_emb, chunks).to("cpu", torch.float16, copy=True),
-        "token_content_mask": trim_chunks(content, chunks).to("cpu", copy=True),
-        "token_valid": trim_chunks(valid, chunks).to("cpu", copy=True),
+        "text_emb": text_emb[:, :tokens].to("cpu", DTYPE, copy=True),
+        "token_content_mask": content[:, :tokens].to("cpu", torch.float32, copy=True),
+        "token_valid": valid[:, :tokens].to("cpu", copy=True),
     }
 
 
-def _pad_tokens(tensor: torch.Tensor, length: int) -> torch.Tensor:
-    if tensor.shape[1] == length:
-        return tensor
-    padded = tensor.new_zeros((tensor.shape[0], length, *tensor.shape[2:]))
-    padded[:, : tensor.shape[1]] = tensor
-    return padded
-
-
-def stack_text(items: list, device, dtype=torch.float16) -> tuple:
-    length = MAX_CHUNKS * CHUNK_LENGTH
-    text_emb = torch.cat([_pad_tokens(x["text_emb"], length) for x in items])
-    content = torch.cat([_pad_tokens(x["token_content_mask"], length) for x in items])
-    valid = torch.cat([_pad_tokens(x["token_valid"], length) for x in items])
+def stack_text(items: list, device, dtype=DTYPE) -> tuple:
+    text_emb = torch.cat([_pad_tokens(x["text_emb"], MAX_TOKENS) for x in items])
+    content = torch.cat(
+        [_pad_tokens(x["token_content_mask"], MAX_TOKENS) for x in items]
+    )
+    valid = torch.cat([_pad_tokens(x["token_valid"], MAX_TOKENS) for x in items])
     return text_emb.to(device, dtype=dtype), content.to(device), valid.to(device)
-
-
-def pack_text(text_emb, valid, content) -> tuple:
-    text_emb, mask, (content,) = pack_chunks(text_emb, valid, content)
-    return text_emb, mask, content
 
 
 class LatentStats:
@@ -130,18 +110,15 @@ class LatentStats:
         std = (self.dc_sq / self.images - mean.pow(2)).clamp(min=0).sqrt()
         print(
             f"Latent stats: rms {rms:.3f}, max|x| {self.max_abs.item():.2f}, "
-            f"channel mean {[round(v, 3) for v in mean.tolist()]} "
-            f"(LATENT_MEAN {list(LATENT_MEAN)}), "
-            f"DC std {[round(v, 3) for v in std.tolist()]} "
-            f"(LATENT_DC_STD {list(LATENT_DC_STD)})"
+            f"channel mean {[round(v, 3) for v in mean.tolist()]}, "
+            f"DC std {[round(v, 3) for v in std.tolist()]}"
         )
 
 
 def build_cache(
     samples,
     vae,
-    text_encoders,
-    tokenizers,
+    text,
     device,
     total=None,
     subset_prob=0.0,
@@ -159,7 +136,7 @@ def build_cache(
     skipped = 0
 
     prepared = prepared_samples(samples, workers)
-    for image, prompt, bucket, time_ids in tqdm(prepared, desc="Caching", total=total):
+    for image, prompt, bucket, _ in tqdm(prepared, desc="Caching", total=total):
         if image is None or prompt is None:
             skipped += 1
             continue
@@ -173,12 +150,9 @@ def build_cache(
         words_after += len(conditioning.split())
 
         with torch.no_grad():
-            latents = (
-                vae.encode(image.to(device)).latent_dist.sample()
-                * vae.config.scaling_factor
-            )
-            text_emb, pooled, content, valid = encode_prompt(
-                conditioning, text_encoders, tokenizers, device, content_cache
+            latents = encode_latents(vae, image.to(device))
+            text_emb, content, valid = encode_prompt(
+                conditioning, text, device, content_cache
             )
 
         stats.absorb(latents)
@@ -186,8 +160,6 @@ def build_cache(
             {
                 "latents": latents.cpu().half(),
                 **compact_text(text_emb, content, valid),
-                "pooled": pooled.cpu().half(),
-                "time_ids": torch.tensor(time_ids, dtype=torch.float32),
                 "bucket": bucket,
             }
         )
@@ -198,8 +170,11 @@ def build_cache(
         print(f"Skipped {skipped} samples with alpha or no image")
 
     if cached:
-        two_chunk = sum(active_chunks(item["token_valid"]) > 1 for item in cached)
-        print(f"Two-chunk captions: {two_chunk}/{len(cached)}")
+        lengths = sorted(int(item["token_valid"].sum()) for item in cached)
+        print(
+            f"Caption tokens: median {lengths[len(lengths) // 2]}, "
+            f"max {lengths[-1]} of {MAX_TOKENS}"
+        )
 
     if subset_prob > 0.0 and cached:
         print(

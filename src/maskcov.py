@@ -7,15 +7,28 @@ import torch
 from tqdm import tqdm
 
 from .config import default_output_dir
-from .model import load_model, DEVICE, SEGMENT_TIMESTEP_RANGES
+from .model import (
+    DEVICE,
+    SEGMENT_TIMESTEP_RANGES,
+    encode_latents,
+    load_model,
+    load_transformer,
+    predict_velocity,
+)
 from .dataset import get_samples, prepared_samples
-from .encoding import encode_prompt, subset_caption, CHUNK_TOKENS, MAX_CHUNKS
+from .encoding import MAX_TOKENS, encode_prompt, subset_caption
 from .encoder import compute_perceptual_discrepancy, SubjectMaskBuilder
 from .encoder import CrossAttentionCapture
 from .encoder.mask_builder import normalize_mask
-from .scheduler import SpatiallyVaryingDDPMScheduler, compute_spatial_noise_scale
-from .scheduler import NOISE_LF_STRENGTH, lowfreq_noise
-from .cache import blend_alpha, blend_masks, pack_text, stack_added_cond, BucketSampler
+from .scheduler import (
+    T_SCALE,
+    add_noise,
+    compute_spatial_noise_scale,
+    predict_x0,
+    sample_t,
+    sigma_for_t,
+)
+from .cache import blend_alpha, blend_masks, compact_text, stack_text, BucketSampler
 from .train import DISCREPANCY_MAX_T
 
 CONDITIONS = ["full", "subset", "shuffled"]
@@ -35,7 +48,6 @@ def _args() -> argparse.Namespace:
     parser.add_argument("--mask_gain", type=float, default=1.5)
     parser.add_argument("--noise_bg_boost", type=float, default=1.5)
     parser.add_argument("--noise_t_ramp", type=float, default=0.3)
-    parser.add_argument("--noise_lf_strength", type=float, default=NOISE_LF_STRENGTH)
     parser.add_argument("--loss_bg_weight", type=float, default=0.25)
     parser.add_argument("--output_dir", type=str, default=default_output_dir())
     return parser.parse_args()
@@ -46,7 +58,7 @@ def _token_count(tokenizer, text: str) -> int:
         text,
         add_special_tokens=False,
         truncation=True,
-        max_length=CHUNK_TOKENS * MAX_CHUNKS,
+        max_length=MAX_TOKENS,
     )["input_ids"]
     return len(ids)
 
@@ -74,7 +86,7 @@ def shuffle_within(content: torch.Tensor, valid: torch.Tensor | None) -> torch.T
     return shuffled
 
 
-def build_probe_cache(args, vae, text_encoders, tokenizers) -> list:
+def build_probe_cache(args, vae, text) -> list:
     rng = random.Random(args.seed)
     content_cache: dict = {}
     cached = []
@@ -82,40 +94,24 @@ def build_probe_cache(args, vae, text_encoders, tokenizers) -> list:
     stream = prepared_samples(
         get_samples(args.cache_size, seed=args.seed), args.cache_workers
     )
-    for image, prompt, bucket, time_ids in tqdm(
-        stream, desc="Caching", total=args.cache_size
-    ):
+    for image, prompt, bucket, _ in tqdm(stream, desc="Caching", total=args.cache_size):
         if image is None or prompt is None:
             continue
 
         subset = subset_caption(prompt, rng, args.subset_min)
 
         with torch.no_grad():
-            latents = (
-                vae.encode(image.to(DEVICE)).latent_dist.sample()
-                * vae.config.scaling_factor
-            )
-            full_emb, full_pooled, full_content, full_valid = encode_prompt(
-                prompt, text_encoders, tokenizers, DEVICE, content_cache
-            )
-            sub_emb, sub_pooled, sub_content, sub_valid = encode_prompt(
-                subset, text_encoders, tokenizers, DEVICE, content_cache
-            )
+            latents = encode_latents(vae, image.to(DEVICE))
+            full = compact_text(*encode_prompt(prompt, text, DEVICE, content_cache))
+            partial = compact_text(*encode_prompt(subset, text, DEVICE, content_cache))
 
         cached.append(
             {
                 "latents": latents.cpu().half(),
-                "text_emb": full_emb.cpu().half(),
-                "pooled": full_pooled.cpu().half(),
-                "time_ids": torch.tensor(time_ids, dtype=torch.float32),
-                "token_content_mask": full_content.cpu(),
-                "token_valid": full_valid.cpu(),
-                "subset_text_emb": sub_emb.cpu().half(),
-                "subset_pooled": sub_pooled.cpu().half(),
-                "subset_token_content_mask": sub_content.cpu(),
-                "subset_token_valid": sub_valid.cpu(),
-                "full_tokens": _token_count(tokenizers[0], prompt),
-                "subset_tokens": _token_count(tokenizers[0], subset),
+                **full,
+                **{f"subset_{key}": value for key, value in partial.items()},
+                "full_tokens": _token_count(text.t5_tokenizer, prompt),
+                "subset_tokens": _token_count(text.t5_tokenizer, subset),
                 "full_words": len(prompt.split()),
                 "subset_words": len(subset.split()),
                 "bucket": bucket,
@@ -126,41 +122,31 @@ def build_probe_cache(args, vae, text_encoders, tokenizers) -> list:
 
 
 def condition_mask(
-    unet,
+    model,
     capture,
-    scheduler,
     mask_builder,
     latents,
     noise,
     t,
+    sigma,
     text_emb,
-    added_cond_kwargs,
     content,
     alpha,
     blur_sigma,
-    encoder_mask=None,
 ):
     spatial_size = (latents.shape[2], latents.shape[3])
 
     with torch.no_grad():
-        uniform_noisy = scheduler.add_noise(latents, noise, t)
+        uniform_noisy = add_noise(latents, noise, sigma)
 
         capture.set_context(content, spatial_size)
         with capture:
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                base_pred = unet(
-                    uniform_noisy.to(dtype=torch.float16),
-                    t,
-                    encoder_hidden_states=text_emb,
-                    added_cond_kwargs=added_cond_kwargs,
-                    encoder_attention_mask=encoder_mask,
-                ).sample.float()
-
+            base_pred = predict_velocity(model, uniform_noisy, sigma, text_emb).float()
             raw = capture.raw_mask(spatial_size)
 
         attn_mask = normalize_mask(raw, capture.gain)
 
-        denoised = scheduler.predict_x0(uniform_noisy.float(), base_pred, t)
+        denoised = predict_x0(uniform_noisy, base_pred, sigma)
         raw_diff = compute_perceptual_discrepancy([denoised], [latents])
 
         gate = (t < DISCREPANCY_MAX_T).float().view(-1, 1, 1, 1)
@@ -172,8 +158,13 @@ def condition_mask(
     return raw, mask
 
 
-def measure(args, unet, vae, text_encoders, tokenizers, scheduler) -> dict:
-    cached = build_probe_cache(args, vae, text_encoders, tokenizers)
+def _stack(items: list, prefix: str) -> tuple:
+    keys = ("text_emb", "token_content_mask", "token_valid")
+    return stack_text([{k: x[prefix + k] for k in keys} for x in items], DEVICE)
+
+
+def measure(args, model, vae, text) -> dict:
+    cached = build_probe_cache(args, vae, text)
     sampler = BucketSampler(cached, args.mini_batch_size)
     if not sampler:
         raise RuntimeError(
@@ -189,7 +180,7 @@ def measure(args, unet, vae, text_encoders, tokenizers, scheduler) -> dict:
         gain=args.mask_gain,
     )
 
-    capture = CrossAttentionCapture(unet, gain=args.mask_gain)
+    capture = CrossAttentionCapture(model, gain=args.mask_gain)
     stats: dict = {}
 
     for segment_name, (t_low, t_high) in SEGMENT_TIMESTEP_RANGES.items():
@@ -202,66 +193,40 @@ def measure(args, unet, vae, text_encoders, tokenizers, scheduler) -> dict:
             latents = torch.cat([x["latents"] for x in items]).float().to(DEVICE)
             batch = latents.shape[0]
 
-            noise = lowfreq_noise(latents, args.noise_lf_strength)
-            t = torch.randint(
-                t_low, t_high + 1, (batch,), device=DEVICE, dtype=torch.long
-            )
+            noise = torch.randn_like(latents)
+            t = sample_t(t_low, t_high, batch, DEVICE)
+            sigma = sigma_for_t(t)
 
             alpha = blend_alpha(step, args.batches)
             blur_sigma = mask_builder.blur_sigma_for_step(step, args.batches)
 
             embeds = {}
             contents = {}
-            conds = {}
-            encoder_masks = {}
-
-            pooled, time_ids = stack_added_cond(items, DEVICE)
-            subset_pooled = torch.cat([x["subset_pooled"] for x in items]).to(
-                DEVICE, dtype=torch.float16
-            )
+            valids = {}
 
             for condition, prefix in (("full", ""), ("subset", "subset_")):
-                embeds[condition], encoder_masks[condition], contents[condition] = (
-                    pack_text(
-                        torch.cat([x[f"{prefix}text_emb"] for x in items]).to(
-                            DEVICE, dtype=torch.float16
-                        ),
-                        torch.cat([x[f"{prefix}token_valid"] for x in items]).to(
-                            DEVICE
-                        ),
-                        torch.cat([x[f"{prefix}token_content_mask"] for x in items]).to(
-                            DEVICE
-                        ),
-                    )
+                embeds[condition], contents[condition], valids[condition] = _stack(
+                    items, prefix
                 )
 
-            conds["full"] = {"text_embeds": pooled, "time_ids": time_ids}
-            conds["subset"] = {"text_embeds": subset_pooled, "time_ids": time_ids}
-            conds["shuffled"] = conds["full"]
-
             embeds["shuffled"] = embeds["full"]
-            encoder_masks["shuffled"] = encoder_masks["full"]
-            contents["shuffled"] = shuffle_within(
-                contents["full"], encoder_masks["full"]
-            )
+            contents["shuffled"] = shuffle_within(contents["full"], valids["full"])
 
             masks = {}
 
             for condition in CONDITIONS:
                 raw, mask = condition_mask(
-                    unet,
+                    model,
                     capture,
-                    scheduler,
                     mask_builder,
                     latents,
                     noise,
                     t,
+                    sigma,
                     embeds[condition],
-                    conds[condition],
                     contents[condition],
                     alpha,
                     blur_sigma,
-                    encoder_masks[condition],
                 )
                 masks[condition] = mask
 
@@ -275,7 +240,7 @@ def measure(args, unet, vae, text_encoders, tokenizers, scheduler) -> dict:
 
                 noise_scale = compute_spatial_noise_scale(
                     mask,
-                    t.float() / 1000.0,
+                    t / T_SCALE,
                     bg_boost=args.noise_bg_boost,
                     t_ramp=args.noise_t_ramp,
                 )
@@ -311,7 +276,7 @@ def measure(args, unet, vae, text_encoders, tokenizers, scheduler) -> dict:
             for key, value in pairs.items():
                 acc["pair"].setdefault(key, []).append(value.detach().cpu())
 
-            del latents, noise, masks, embeds, contents, conds
+            del latents, noise, masks, embeds, contents, valids
             if step % 10 == 0:
                 torch.cuda.empty_cache()
 
@@ -370,24 +335,9 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     models = load_model()
-    # pyrefly: ignore [missing-attribute]
-    unet = models["pipe"].unet.eval()
-    for param in unet.parameters():
-        param.requires_grad_(False)
+    model = load_transformer().to(DEVICE).eval().requires_grad_(False)
 
-    scheduler = SpatiallyVaryingDDPMScheduler.from_config(
-        # pyrefly: ignore [missing-attribute]
-        models["pipe"].scheduler.config
-    )
-
-    stats = measure(
-        args,
-        unet,
-        models["vae"],
-        models["text_encoders"],
-        models["tokenizers"],
-        scheduler,
-    )
+    stats = measure(args, model, models["vae"], models["text"])
 
     _report(stats)
 

@@ -10,13 +10,18 @@ from tqdm import tqdm
 from transformers import CLIPModel, CLIPProcessor
 
 from .config import default_output_dir
-from .encoding import encode_for_sampling
 from .features import SPACES, FeatureSpaces, project
-from .inference import ADAPTER_BASE_PATH, load_pipe, make_two_row_grid
-from .model import NUM_INFERENCE_STEPS
+from .inference import (
+    ADAPTER_BASE_PATH,
+    encode_for_pipe,
+    load_pipe,
+    make_two_row_grid,
+)
+from .model import MODEL_ID, NUM_INFERENCE_STEPS
 from .sampler import (
     COND_HI,
     COND_LO,
+    DEFAULT_GUIDANCE,
     NEGATIVE_PROMPT,
     PG_HI,
     PG_LO,
@@ -55,6 +60,7 @@ _UNRECORDED_NEGATIVE = (
     "lingerie, cleavage, nude, ugly, low quality, lowres, worst quality, "
     "text, watermark, comic"
 )
+_UNRECORDED_MODEL = "glides/illustriousxl"
 
 PROMPTS = [
     "a girl",
@@ -92,7 +98,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--basin_seeds", type=int, default=4)
     parser.add_argument("--seed_base", type=int, default=1000)
     parser.add_argument("--steps", type=int, default=NUM_INFERENCE_STEPS)
-    parser.add_argument("--guidance", type=float, default=7.0)
+    parser.add_argument("--guidance", type=float, default=DEFAULT_GUIDANCE)
     parser.add_argument("--basin_guidance", type=float, default=1.5)
     parser.add_argument("--strength", type=float, default=0.8)
     parser.add_argument("--width", type=int, default=832)
@@ -103,7 +109,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--sigma_cutover", type=float, default=0.8)
     parser.add_argument("--offset", type=float, default=0.0)
     parser.add_argument("--gamma", type=float, default=1.0)
-    parser.add_argument("--latent_lf", type=float, default=1.0)
     parser.add_argument("--cond_sigma", type=float, default=0.0)
     parser.add_argument("--cond_lo", type=float, default=COND_LO)
     parser.add_argument("--cond_hi", type=float, default=COND_HI)
@@ -118,17 +123,21 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base_from", type=str, default="")
     parser.add_argument("--negative_prompt", type=str, default=NEGATIVE_PROMPT)
+    parser.add_argument("--compile", type=int, default=0)
     return parser
 
 
 def _args() -> argparse.Namespace:
-    return _parser().parse_args()
+    args = _parser().parse_args()
+    args.base_model = MODEL_ID
+    return args
 
 
 def _with_defaults(args: dict) -> dict:
     return {
         **vars(_parser().parse_args([])),
         "negative_prompt": _UNRECORDED_NEGATIVE,
+        "base_model": _UNRECORDED_MODEL,
         **args,
     }
 
@@ -302,7 +311,13 @@ def _features_path(path: str) -> str:
     return path if path.endswith(".pt") else os.path.join(path, "eval", "features.pt")
 
 
-_UNPAIRED_ARGS = ("adapter_path", "output_dir", "compare", "no_contact_sheets")
+_UNPAIRED_ARGS = (
+    "adapter_path",
+    "output_dir",
+    "compare",
+    "no_contact_sheets",
+    "compile",
+)
 _BASE_FREE_ARGS = _UNPAIRED_ARGS + ("base_from", "strength")
 
 
@@ -353,6 +368,11 @@ def compare(baseline_path: str, candidate_path: str) -> dict:
             raise ValueError(f"Cannot pair: the two evals differ in {key}")
     baseline_args = _with_defaults(baseline["args"])
     candidate_args = _with_defaults(candidate["args"])
+    if baseline_args["base_model"] != candidate_args["base_model"]:
+        raise ValueError(
+            f"Cannot pair: base model {baseline_args['base_model']} against "
+            f"{candidate_args['base_model']}"
+        )
     differing = sorted(
         k
         for k in set(baseline_args) | set(candidate_args)
@@ -437,19 +457,14 @@ def main():
     os.makedirs(sheet_dir, exist_ok=True)
 
     print("Loading pipeline...")
-    pipe = load_pipe(args.adapter_path)
+    pipe = load_pipe(args.adapter_path, compile=bool(args.compile))
 
     clip = CLIPModel.from_pretrained(CLIP_ID).to(device).eval()
     processor = CLIPProcessor.from_pretrained(CLIP_ID)
     probe = text_probe(clip, processor)
 
-    encoders = [pipe.text_encoder, pipe.text_encoder_2]
-    tokenizers = [pipe.tokenizer, pipe.tokenizer_2]
-
     encoded = {
-        prompt: encode_for_sampling(
-            prompt, args.negative_prompt, encoders, tokenizers, device
-        )
+        prompt: encode_for_pipe(pipe, prompt, args.negative_prompt)
         for prompt in prompts
     }
 
@@ -460,7 +475,6 @@ def main():
         num_inference_steps=args.steps,
         cutover=args.cutover,
         sigma_cutover=args.sigma_cutover,
-        latent_lf=args.latent_lf,
     )
 
     black = {"basin": 0, "lora": 0, "base": 0}
@@ -499,13 +513,12 @@ def main():
         basin_features = []
         basin_spaces: dict[str, list] = {s: [] for s in SPACES}
         for index, prompt in enumerate(tqdm(prompts, desc="basin")):
-            positive, positive_pooled, negative, negative_pooled = encoded[prompt]
+            positive, negative, valid, _ = encoded[prompt]
             images = anchor_generate(
                 pipe,
                 positive,
-                positive_pooled,
                 negative,
-                negative_pooled,
+                valid=valid,
                 seeds=[
                     args.seed_base + index * 100 + s for s in range(args.basin_seeds)
                 ],
@@ -541,13 +554,12 @@ def main():
         per_prompt = []
 
         for index, prompt in enumerate(tqdm(prompts, desc=label)):
-            positive, positive_pooled, negative, negative_pooled = encoded[prompt]
+            positive, negative, valid, _ = encoded[prompt]
             images = anchor_generate(
                 pipe,
                 positive,
-                positive_pooled,
                 negative,
-                negative_pooled,
+                valid=valid,
                 seeds=seed_list[index],
                 use_lora=use_lora,
                 guidance=args.guidance,

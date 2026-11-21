@@ -9,7 +9,7 @@ from transformers import CLIPModel, CLIPProcessor
 
 from .cache import load_cache, save_cache
 from .eval import CLIP_ID, TEXTUAL_THRESHOLD, text_probe, textual_probability
-from .model import DEVICE, load_vae
+from .model import DEVICE, decode_latents, load_vae
 from .scorer import ImageScorer
 
 CELL = (320, 448)
@@ -77,8 +77,7 @@ def select(
 
 @torch.no_grad()
 def decode(vae, latents: torch.Tensor) -> torch.Tensor:
-    scaled = latents.to(DEVICE, dtype=torch.float16) / vae.config.scaling_factor
-    return vae.decode(scaled).sample.float().clamp(-1.0, 1.0)
+    return decode_latents(vae, latents.to(DEVICE)).clamp(-1.0, 1.0)
 
 
 def to_image(pixels: torch.Tensor) -> Image.Image:

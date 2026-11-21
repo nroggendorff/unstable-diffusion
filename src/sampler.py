@@ -1,61 +1,55 @@
-import contextlib
 import math
-from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers import EulerDiscreteScheduler
+from PIL import Image
 
-from .encoding import rms_scaled_noise, HIDDEN_SPLIT
-from .model import EARLY_SEG, MID_SEG, NUM_INFERENCE_STEPS
-from .scheduler import LATENT_MEAN, NOISE_LF_STRENGTH, TERMINAL_LEAK, lowfreq_field
+from .encoding import rms_scaled_noise
+from .model import (
+    EARLY_SEG,
+    LATENT_CHANNELS,
+    MID_SEG,
+    NUM_INFERENCE_STEPS,
+    decode_latents,
+    predict_velocity,
+)
+from .scheduler import sampling_sigmas
 
 ALL_SEGMENTS = ["early", "mid", "late"]
 
 NEGATIVE_PROMPT = (
     "nsfw, explicit, questionable, sensitive, suggestive, underwear, panties, "
-    "lingerie, cleavage, nude, ugly, low quality, lowres, worst quality, "
-    "text, watermark, comic, speech bubble, 4koma, multiple views, english text, logo"
+    "lingerie, cleavage, nude, worst quality, low quality, score_1, score_2, score_3, "
+    "blurry, jpeg artifacts, text, watermark, artist name, comic, speech bubble, "
+    "4koma, multiple views, english text, logo"
 )
+
+DEFAULT_GUIDANCE = 4.0
+VAE_SCALE = 8
 
 _BOUNDARIES = [EARLY_SEG, EARLY_SEG + MID_SEG]
 _BLEND_HALF = 2
 _MAX_RAW_GUIDANCE = 30.0
 
 
-def prior_deviation(init_sigma: float, strength: float = NOISE_LF_STRENGTH) -> float:
-    sigma = max(init_sigma**2 - 1.0, 0.0) ** 0.5
-    return (1.0 + strength * (TERMINAL_LEAK * sigma) ** 2) ** 0.5
-
-
 def prior_latents(
     shape: tuple[int, int, int, int],
     generators: list[torch.Generator],
     device,
-    dtype,
-    init_sigma: float,
-    lf: float = 1.0,
-    strength: float = NOISE_LF_STRENGTH,
 ) -> torch.Tensor:
     batch, channels, height, width = shape
-    deviation = prior_deviation(init_sigma, strength)
-    mean = torch.tensor(LATENT_MEAN[:channels], device=device).view(1, channels, 1, 1)
-
-    samples = []
-    for index in range(batch):
-        generator = generators[index]
-        noise = torch.randn(
-            (1, channels, height, width),
-            generator=generator,
-            device=device,
-            dtype=torch.float32,
-        )
-        if lf > 0.0:
-            field = lowfreq_field((1, channels, height, width), generator, device)
-            noise = noise + lf * (mean + deviation * field) / init_sigma
-        samples.append(noise)
-
-    return torch.cat(samples).to(dtype)
+    return torch.cat(
+        [
+            torch.randn(
+                (1, channels, height, width),
+                generator=generators[index],
+                device=device,
+                dtype=torch.float32,
+            )
+            for index in range(batch)
+        ]
+    )
 
 
 def adapter_weights(step_index: int, strength: float = 1.0) -> list[float]:
@@ -78,6 +72,19 @@ def adapter_weights(step_index: int, strength: float = 1.0) -> list[float]:
     return weights
 
 
+def active_adapters(adapters, weights) -> tuple[list[str], list[float]]:
+    pairs = [(name, weight) for name, weight in zip(adapters, weights) if weight != 0.0]
+    return [name for name, _ in pairs], [weight for _, weight in pairs]
+
+
+def step_adapter_weights(
+    step_index: int, num_inference_steps: int, strength: float
+) -> list[float]:
+    if step_index == num_inference_steps - 1:
+        return [0.0, 0.0, 0.0]
+    return adapter_weights(step_index, strength)
+
+
 def progress(step_index: int, num_inference_steps: int) -> float:
     return 1.0 - step_index / max(num_inference_steps - 1, 1)
 
@@ -96,38 +103,15 @@ def lied_timestep(
     )
 
 
-@contextlib.contextmanager
-def lie_about_noise(pipe, offset: float, gamma: float):
+def timestep_plan(schedule: torch.Tensor, offset: float, gamma: float):
     if offset == 0.0 and gamma == 1.0:
-        yield
-        return
-
-    original = pipe.unet.forward
-
-    def forward(sample, timestep, *args, **kwargs):
-        schedule = pipe.scheduler.timesteps
-        index = int((schedule - timestep).abs().argmin().item())
-        return original(
-            sample,
-            lied_timestep(schedule, index, offset, gamma).to(
-                timestep.dtype if torch.is_tensor(timestep) else torch.float32
-            ),
-            *args,
-            **kwargs,
-        )
-
-    pipe.unet.forward = forward
-    try:
-        yield
-    finally:
-        pipe.unet.forward = original
+        return lambda step_index: schedule[step_index]
+    return lambda step_index: lied_timestep(schedule, step_index, offset, gamma)
 
 
 def anchor_plan(
     positive: torch.Tensor,
-    positive_pooled: torch.Tensor,
     negative: torch.Tensor,
-    negative_pooled: torch.Tensor,
     num_inference_steps: int,
     guidance: float,
     alpha: float,
@@ -135,24 +119,23 @@ def anchor_plan(
     cutover: float,
     sigma_cutover: float,
     generator: torch.Generator | None = None,
+    valid: torch.Tensor | None = None,
 ):
-    embed_noise = rms_scaled_noise(positive, sigma, generator, split=HIDDEN_SPLIT)
-    pooled_noise = rms_scaled_noise(positive_pooled, sigma, generator)
+    embed_noise = rms_scaled_noise(positive, sigma, generator, valid=valid)
     anchor = torch.lerp(negative, positive, alpha)
-    anchor_pooled = torch.lerp(negative_pooled, positive_pooled, alpha)
 
     def raw_guidance(step_index: int) -> float:
         if alpha == 0.0 or progress(step_index, num_inference_steps) <= cutover:
             return guidance
         return max(1.01, min(_MAX_RAW_GUIDANCE, (guidance - alpha) / (1.0 - alpha)))
 
-    def anchor_at(step_index: int):
+    def anchor_at(step_index: int) -> torch.Tensor:
         step_progress = progress(step_index, num_inference_steps)
         if step_progress <= cutover:
-            return negative, negative_pooled
+            return negative
         if step_progress > sigma_cutover:
-            return anchor + embed_noise, anchor_pooled + pooled_noise
-        return anchor, anchor_pooled
+            return anchor + embed_noise
+        return anchor
 
     return anchor_at, raw_guidance
 
@@ -175,92 +158,46 @@ def early_weight(
 
 def cond_noise_plan(
     positive: torch.Tensor,
-    positive_pooled: torch.Tensor,
     seeds: list[int],
     num_inference_steps: int,
     sigma: float,
     lo: float,
     hi: float,
+    valid: torch.Tensor | None = None,
 ):
     if sigma <= 0.0:
-        return lambda step_index: (positive, positive_pooled)  # noqa: ARG005
+        return lambda step_index: positive  # noqa: ARG005
 
-    noise, pooled_noise = [], []
+    noise = []
     for row, seed in enumerate(seeds):
         generator = torch.Generator(device=positive.device).manual_seed(
             seed ^ COND_NOISE_SALT
         )
+        row_valid = None if valid is None else valid[min(row, valid.shape[0] - 1)][None]
         noise.append(
-            rms_scaled_noise(
-                positive[row : row + 1], sigma, generator, split=HIDDEN_SPLIT
-            )
-        )
-        pooled_noise.append(
-            rms_scaled_noise(positive_pooled[row : row + 1], sigma, generator)
+            rms_scaled_noise(positive[row : row + 1], sigma, generator, valid=row_valid)
         )
     embed_noise = torch.cat(noise)
-    pooled_offset = torch.cat(pooled_noise)
 
-    def positive_at(step_index: int):
+    def positive_at(step_index: int) -> torch.Tensor:
         weight = early_weight(step_index, num_inference_steps, lo, hi)
         if weight == 0.0:
-            return positive, positive_pooled
-        return positive + weight * embed_noise, positive_pooled + weight * pooled_offset
+            return positive
+        return positive + weight * embed_noise
 
     return positive_at
 
 
-PG_SPACES = ("latent", "semantic")
+PG_SPACES = ("latent",)
 PG_LO = 0.5
 PG_HI = 0.75
 PG_POOL = 8
-PG_SEMANTIC_SIDE = 28
-TAESD_ID = "madebyollin/taesdxl"
-DINO_ID = "facebook/dinov2-small"
-_IMAGENET_MEAN = (0.485, 0.456, 0.406)
-_IMAGENET_STD = (0.229, 0.224, 0.225)
-_DINO_PATCH = 14
 
 
 def pg_grid(height: int, width: int, space: str) -> tuple[int, int]:
-    if space == "latent":
-        return max(1, height // PG_POOL), max(1, width // PG_POOL)
-    scale = PG_SEMANTIC_SIDE / min(height, width)
-    return max(1, round(height * scale)), max(1, round(width * scale))
-
-
-class SemanticEmbedder(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        from diffusers import AutoencoderTiny
-        from transformers import Dinov2Model
-
-        taesd: Any = AutoencoderTiny.from_pretrained(TAESD_ID)
-        self.decoder = taesd.decoder
-        self.dino = Dinov2Model.from_pretrained(DINO_ID)
-        self.eval().requires_grad_(False)
-
-    def forward(self, latents: torch.Tensor) -> torch.Tensor:
-        images = self.decoder(latents.float())
-        size = [
-            _DINO_PATCH * max(1, round(side / _DINO_PATCH))
-            for side in images.shape[-2:]
-        ]
-        images = F.interpolate(images, size=size, mode="bilinear", align_corners=False)
-        mean = torch.tensor(_IMAGENET_MEAN, device=images.device).view(1, 3, 1, 1)
-        std = torch.tensor(_IMAGENET_STD, device=images.device).view(1, 3, 1, 1)
-        pixels = ((images + 1.0) / 2.0 - mean) / std
-        return F.normalize(self.dino(pixel_values=pixels).pooler_output, dim=-1)
-
-
-_EMBEDDERS: dict[str, SemanticEmbedder] = {}
-
-
-def semantic_embedder(device) -> SemanticEmbedder:
-    key = str(device)
-    if key not in _EMBEDDERS:
-        _EMBEDDERS[key] = SemanticEmbedder().to(device)
-    return _EMBEDDERS[key]
+    if space != "latent":
+        raise ValueError(f"pg space must be one of {PG_SPACES}, not {space!r}")
+    return max(1, height // PG_POOL), max(1, width // PG_POOL)
 
 
 def _flat(coarse: torch.Tensor) -> torch.Tensor:
@@ -295,64 +232,61 @@ def repulsion(x0: torch.Tensor, grid: tuple[int, int], embed=_flat) -> torch.Ten
     return field / rms
 
 
-def _epsilon_euler(scheduler) -> bool:
-    prediction = getattr(getattr(scheduler, "config", None), "prediction_type", None)
-    return isinstance(scheduler, EulerDiscreteScheduler) and prediction == "epsilon"
-
-
-@contextlib.contextmanager
-def particle_guidance(
-    pipe,
-    num_inference_steps: int,
+def particle_shift(
+    x: torch.Tensor,
+    velocity: torch.Tensor,
+    sigma: float,
+    weight: float,
     strength: float,
-    lo: float,
-    hi: float,
     space: str = "latent",
-):
-    if strength <= 0.0:
-        yield
-        return
-
-    if space not in PG_SPACES:
-        raise ValueError(f"pg space must be one of {PG_SPACES}, not {space!r}")
-    scheduler = pipe.scheduler
-    if not _epsilon_euler(scheduler):
-        raise ValueError(
-            "particle guidance reads x0 as sample - sigma * eps and needs the pinned "
-            f"epsilon EulerDiscreteScheduler, not {type(scheduler).__name__}"
-        )
-    embed = semantic_embedder(pipe.unet.device) if space == "semantic" else _flat
-    original = scheduler.step
-
-    def step(model_output, timestep, sample, *args, **kwargs):
-        index = int((scheduler.timesteps - timestep).abs().argmin().item())
-        weight = early_weight(index, num_inference_steps, lo, hi)
-        if weight == 0.0:
-            return original(model_output, timestep, sample, *args, **kwargs)
-        sigma = float(scheduler.sigmas[index])
-        x0 = sample.float() - sigma * model_output.float()
-        grid = pg_grid(x0.shape[-2], x0.shape[-1], space)
-        shift = (strength * weight / sigma) * repulsion(x0, grid, embed)
-        guided = (model_output.float() - shift).to(model_output.dtype)
-        return original(guided, timestep, sample, *args, **kwargs)
-
-    scheduler.step = step
-    try:
-        yield
-    finally:
-        scheduler.step = original
+) -> torch.Tensor:
+    x0 = x.float() - sigma * velocity.float()
+    grid = pg_grid(x0.shape[-2], x0.shape[-1], space)
+    return (strength * weight / sigma) * repulsion(x0, grid)
 
 
-def anchor_generate(
+class AdapterState:
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.state = None
+
+    def apply(self, names: list[str], scales: list[float]):
+        state = (tuple(names), tuple(scales))
+        if state == self.state:
+            return
+        if names:
+            self.pipe.enable_lora()
+            self.pipe.set_adapters(list(names), list(scales))
+        else:
+            self.pipe.disable_lora()
+        self.state = state
+
+
+def guided_velocity(transformer, x, timestep, uncond, cond, guidance):
+    out = predict_velocity(
+        transformer, torch.cat([x, x]), timestep, torch.cat([uncond, cond])
+    ).float()
+    v_uncond, v_cond = out.chunk(2)
+    return v_uncond + guidance * (v_cond - v_uncond)
+
+
+def to_images(pixels: torch.Tensor) -> list[Image.Image]:
+    arrays = ((pixels.float() / 2 + 0.5).clamp(0, 1) * 255).round().to(torch.uint8)
+    return [
+        Image.fromarray(row.permute(1, 2, 0).cpu().numpy().astype(np.uint8))
+        for row in arrays
+    ]
+
+
+@torch.no_grad()
+def anchor_latents(
     pipe,
     positive: torch.Tensor,
-    positive_pooled: torch.Tensor,
     negative: torch.Tensor,
-    negative_pooled: torch.Tensor,
     seeds: list[int],
     use_lora: bool = True,
     strength: float = 0.8,
-    guidance: float = 7.0,
+    guidance: float = DEFAULT_GUIDANCE,
     width: int = 832,
     height: int = 1216,
     num_inference_steps: int = NUM_INFERENCE_STEPS,
@@ -362,7 +296,6 @@ def anchor_generate(
     sigma_cutover: float = 0.8,
     offset: float = 0.0,
     gamma: float = 1.0,
-    latent_lf: float = 1.0,
     cond_sigma: float = 0.0,
     cond_lo: float = COND_LO,
     cond_hi: float = COND_HI,
@@ -370,29 +303,23 @@ def anchor_generate(
     pg_lo: float = PG_LO,
     pg_hi: float = PG_HI,
     pg_space: str = "latent",
-):
+    valid: torch.Tensor | None = None,
+    on_step=None,
+) -> torch.Tensor:
+    if pg_strength > 0.0 and pg_space not in PG_SPACES:
+        raise ValueError(f"pg space must be one of {PG_SPACES}, not {pg_space!r}")
+
+    device = pipe.device
     batch = len(seeds)
-    last_step = num_inference_steps - 1
+    positive = positive.to(device).expand(batch, -1, -1)
+    negative = negative.to(device).expand(batch, -1, -1)
+    if valid is not None:
+        valid = valid.to(device)
 
-    positive = positive.expand(batch, -1, -1)
-    negative = negative.expand(batch, -1, -1)
-    positive_pooled = positive_pooled.expand(batch, -1)
-    negative_pooled = negative_pooled.expand(batch, -1)
-
-    if use_lora:
-        pipe.enable_lora()
-        pipe.set_adapters(ALL_SEGMENTS, adapter_weights(0, strength))
-    else:
-        pipe.disable_lora()
-
-    jitter_generator = torch.Generator(device=positive.device).manual_seed(
-        seeds[0] ^ 0x5EED
-    )
+    jitter_generator = torch.Generator(device=device).manual_seed(seeds[0] ^ 0x5EED)
     anchor_at, raw_guidance = anchor_plan(
         positive,
-        positive_pooled,
         negative,
-        negative_pooled,
         num_inference_steps,
         guidance,
         alpha,
@@ -400,73 +327,56 @@ def anchor_generate(
         cutover,
         sigma_cutover,
         jitter_generator,
+        valid,
     )
     positive_at = cond_noise_plan(
-        positive,
-        positive_pooled,
-        seeds,
-        num_inference_steps,
-        cond_sigma,
-        cond_lo,
-        cond_hi,
+        positive, seeds, num_inference_steps, cond_sigma, cond_lo, cond_hi, valid
     )
 
-    def callback(p, step_index, timestep, callback_kwargs):  # noqa: ARG001
-        if use_lora:
-            if step_index + 1 == last_step:
-                p.set_adapters(ALL_SEGMENTS, [0.0, 0.0, 0.0])
-            else:
-                p.set_adapters(ALL_SEGMENTS, adapter_weights(step_index + 1, strength))
+    sigmas = sampling_sigmas(num_inference_steps, device)
+    schedule = sigmas[:num_inference_steps]
+    timestep_at = timestep_plan(schedule, offset, gamma)
+    sigma_values = sigmas.tolist()
 
-        p._guidance_scale = raw_guidance(min(step_index + 1, last_step))
-
-        anchor, anchor_pooled = anchor_at(min(step_index + 1, last_step))
-        step_positive, step_pooled = positive_at(min(step_index + 1, last_step))
-        callback_kwargs["prompt_embeds"] = torch.cat([anchor, step_positive])
-        callback_kwargs["add_text_embeds"] = torch.cat([anchor_pooled, step_pooled])
-        return callback_kwargs
-
-    pipe.scheduler.set_timesteps(num_inference_steps, device=pipe.unet.device)
-    generators = [torch.Generator(device="cuda").manual_seed(s) for s in seeds]
-    scale = pipe.vae_scale_factor
-    latents = prior_latents(
-        (batch, pipe.unet.config.in_channels, height // scale, width // scale),
+    generators = [torch.Generator(device=device).manual_seed(s) for s in seeds]
+    x = prior_latents(
+        (batch, LATENT_CHANNELS, height // VAE_SCALE, width // VAE_SCALE),
         generators,
-        pipe.unet.device,
-        pipe.unet.dtype,
-        init_sigma=float(pipe.scheduler.init_noise_sigma),
-        lf=latent_lf,
+        device,
     )
 
-    start_anchor, start_anchor_pooled = anchor_at(0)
-    start_positive, start_positive_pooled = positive_at(0)
-
+    adapters = AdapterState(pipe)
     try:
-        with (
-            lie_about_noise(pipe, offset, gamma),
-            particle_guidance(
-                pipe, num_inference_steps, pg_strength, pg_lo, pg_hi, pg_space
-            ),
-        ):
-            result = pipe(
-                prompt_embeds=start_positive,
-                pooled_prompt_embeds=start_positive_pooled,
-                negative_prompt_embeds=start_anchor,
-                negative_pooled_prompt_embeds=start_anchor_pooled,
-                width=width,
-                height=height,
-                num_inference_steps=num_inference_steps,
-                guidance_scale=raw_guidance(0),
-                generator=generators,
-                latents=latents,
-                callback_on_step_end=callback,
-                callback_on_step_end_tensor_inputs=[
-                    "latents",
-                    "prompt_embeds",
-                    "add_text_embeds",
-                ],
+        for index in range(num_inference_steps):
+            weights = step_adapter_weights(index, num_inference_steps, strength)
+            adapters.apply(*active_adapters(ALL_SEGMENTS, weights if use_lora else []))
+
+            velocity = guided_velocity(
+                pipe.transformer,
+                x,
+                timestep_at(index),
+                anchor_at(index),
+                positive_at(index),
+                raw_guidance(index),
             )
-        return result.images
+
+            current, following = sigma_values[index], sigma_values[index + 1]
+            weight = early_weight(index, num_inference_steps, pg_lo, pg_hi)
+            if pg_strength > 0.0 and weight > 0.0:
+                velocity = velocity - particle_shift(
+                    x, velocity, current, weight, pg_strength, pg_space
+                )
+
+            x = x + velocity * (following - current)
+            if on_step is not None:
+                on_step(index, x)
+        return x
     finally:
         pipe.disable_lora()
         torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def anchor_generate(pipe, positive, negative, seeds, **settings) -> list[Image.Image]:
+    latents = anchor_latents(pipe, positive, negative, seeds, **settings)
+    return to_images(decode_latents(pipe.vae, latents))

@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -16,7 +17,6 @@ from .cache import (
     blend_masks,
     compact_text,
     load_cache,
-    pack_text,
     save_cache,
     stack_text,
 )
@@ -41,21 +41,26 @@ from .encoder.mask_builder import (
     percentile_normalize,
     relative_normalize,
 )
-from .encoder.attn_mask import _CapturingProcessor
+from .encoder.attn_mask import CrossAttentionCapture
 from .encoding import (
-    CHUNK_LENGTH,
-    HIDDEN_SPLIT,
-    MAX_CHUNKS,
-    POOLED_DIM,
-    active_chunks,
+    MAX_TOKENS,
+    _token_text,
+    active_tokens,
     encode_prompt,
-    pack_chunks,
     rms_scaled_noise,
-    sampling_chunk_mask,
     split_clauses,
     subset_caption,
 )
-from .model import EARLY_SEG, NUM_INFERENCE_STEPS, SEGMENT_TIMESTEP_RANGES
+from .model import (
+    EARLY_SEG,
+    FLOW_SHIFT,
+    MODEL_ID,
+    NUM_INFERENCE_STEPS,
+    SEGMENT_TIMESTEP_RANGES,
+    TextStack,
+    decode_latents,
+    share_processors,
+)
 from .curate import basin_radius, select
 from .eval import (
     PROMPTS,
@@ -81,7 +86,6 @@ from .rl import (
     adapter_exposure,
     clip_by_exposure,
     composed_prompt,
-    decode_pixels,
     floor_penalty,
     scaled_bucket,
 )
@@ -93,29 +97,26 @@ from .sampler import (
     PG_HI,
     PG_LO,
     PG_POOL,
-    PG_SEMANTIC_SIDE,
     PG_SPACES,
     adapter_weights,
+    anchor_latents,
     cond_noise_plan,
     early_weight,
     lied_timestep,
-    particle_guidance,
+    particle_shift,
     pg_grid,
-    prior_deviation,
     prior_latents,
     repulsion,
+    step_adapter_weights,
 )
 from .scheduler import (
-    LATENT_DC_STD,
-    LATENT_MEAN,
-    NOISE_LF_STRENGTH,
-    PRIOR_DC,
-    PRIOR_LEVELS,
-    TERMINAL_LEAK,
-    SpatiallyVaryingDDPMScheduler,
+    add_noise,
     compute_spatial_noise_scale,
-    lowfreq_field,
-    lowfreq_noise,
+    flow_target,
+    predict_x0,
+    sampling_sigmas,
+    shift_sigma,
+    sigma_for_t,
 )
 from .scorer import square_views
 from .train import (
@@ -128,10 +129,7 @@ from .train import (
     TIMESTEP_RANGES,
 )
 
-INIT_SIGMA = 11.5203
-
-MEASURED_BLOCK_VARIANCE = {8: 0.5978, 16: 0.5075, 32: 0.3966, 64: 0.2995}
-MEASURED_DC_VARIANCE = 0.2554
+CHANNELS = 16
 
 _failures: list[str] = []
 
@@ -143,172 +141,177 @@ def check(name: str, condition, detail: str = "") -> None:
         _failures.append(name)
 
 
-def make_scheduler():
-    scheduler = SpatiallyVaryingDDPMScheduler(
-        num_train_timesteps=1000,
-        beta_start=0.00085,
-        beta_end=0.012,
-        beta_schedule="scaled_linear",
-        steps_offset=1,
-        timestep_spacing="leading",
-    )
-    scheduler.set_timesteps(30)
-    return scheduler
-
-
-class _DummyUNet(torch.nn.Module):
-    def __init__(self):
+class _DummyTransformer(torch.nn.Module):
+    def __init__(self, oracle=None):
         super().__init__()
-        self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
-        self.seen_added_cond = "unset"
+        self.conv = torch.nn.Conv2d(CHANNELS, CHANNELS, 3, padding=1)
+        self.oracle = oracle
+        self.seen: dict = {}
 
-    def forward(self, sample, t, encoder_hidden_states=None, **kwargs):  # noqa: ARG002
-        self.seen_added_cond = kwargs.get("added_cond_kwargs", "missing")
-        self.seen_mask = kwargs.get("encoder_attention_mask", "missing")
-        return SimpleNamespace(sample=self.conv(sample.float()))
+    def forward(
+        self,
+        hidden_states,
+        timestep,
+        encoder_hidden_states=None,
+        attention_mask=None,
+        padding_mask=None,
+        return_dict=True,
+    ):
+        self.seen = dict(
+            hidden_states=hidden_states,
+            timestep=timestep,
+            encoder_hidden_states=encoder_hidden_states,
+            attention_mask=attention_mask,
+            padding_mask=padding_mask,
+            return_dict=return_dict,
+        )
+        if self.oracle is not None:
+            return (self.oracle.unsqueeze(2),)
+        return (self.conv(hidden_states.squeeze(2).float()).unsqueeze(2),)
 
 
-class _DummyTokenizer:
-    bos_token_id = 49406
-    eos_token_id = 49407
+class _Batch(SimpleNamespace):
+    def __getitem__(self, key):
+        return getattr(self, key)
 
-    def __init__(self, pad_token_id=49407):
-        self.pad_token_id = pad_token_id
-        self._ids: dict = {}
-        self._words: dict = {}
+
+class _DummyQwenTokenizer:
+    pad_token_id = 99
+
+    def __init__(self):
+        self.vocab: dict = {}
 
     def __call__(
         self,
-        text,
-        add_special_tokens=False,  # noqa: ARG002
+        prompts,
+        padding="longest",  # noqa: ARG002
+        max_length=MAX_TOKENS,
         truncation=True,  # noqa: ARG002
-        max_length=150,  # noqa: ARG002
+        return_tensors="pt",  # noqa: ARG002
     ):
+        rows = [
+            [self.vocab.setdefault(w, len(self.vocab) + 100) for w in p.split()]
+            for p in prompts
+        ]
+        rows = [row[:max_length] for row in rows]
+        longest = max(len(row) for row in rows)
+        ids = [row + [self.pad_token_id] * (longest - len(row)) for row in rows]
+        mask = [[1] * len(row) + [0] * (longest - len(row)) for row in rows]
+        return _Batch(
+            input_ids=torch.tensor(ids, dtype=torch.long).view(len(rows), longest),
+            attention_mask=torch.tensor(mask, dtype=torch.long).view(
+                len(rows), longest
+            ),
+        )
+
+
+class _DummyT5Tokenizer:
+    pad_token_id = 0
+    eos_token_id = 1
+    all_special_ids = [0, 1, 2]
+
+    def __init__(self):
+        self.pieces = {0: "<pad>", 1: "</s>", 2: "<unk>"}
+        self.ids: dict = {}
+
+    def _piece(self, piece: str) -> int:
+        if piece not in self.ids:
+            self.ids[piece] = len(self.pieces)
+            self.pieces[self.ids[piece]] = piece
+        return self.ids[piece]
+
+    def _encode(self, text: str) -> list[int]:
         ids = []
-        for word in text.lower().split():
-            if word not in self._ids:
-                self._ids[word] = len(self._ids) + 1
-                self._words[self._ids[word]] = word
-            ids.append(self._ids[word])
-        return {"input_ids": ids[:max_length]}
+        for word in text.split():
+            bare = word.rstrip(string.punctuation)
+            ids.append(self._piece("\u2581" + bare) if bare else self._piece("\u2581"))
+            if bare != word:
+                ids.append(self._piece(word[len(bare) :]))
+        return ids
+
+    def __call__(
+        self,
+        prompts,
+        padding="longest",  # noqa: ARG002
+        max_length=MAX_TOKENS,
+        truncation=True,  # noqa: ARG002
+        return_tensors=None,
+        add_special_tokens=True,
+    ):
+        single = isinstance(prompts, str)
+        rows = [self._encode(p) for p in ([prompts] if single else prompts)]
+        if add_special_tokens:
+            rows = [row + [self.eos_token_id] for row in rows]
+        rows = [row[:max_length] for row in rows]
+        if return_tensors is None:
+            return {"input_ids": rows[0] if single else rows}
+        longest = max(len(row) for row in rows)
+        ids = [row + [self.pad_token_id] * (longest - len(row)) for row in rows]
+        mask = [[1] * len(row) + [0] * (longest - len(row)) for row in rows]
+        return _Batch(
+            input_ids=torch.tensor(ids, dtype=torch.long),
+            attention_mask=torch.tensor(mask, dtype=torch.long),
+        )
 
     def convert_ids_to_tokens(self, token_id):
-        return self._words.get(int(token_id), "")
+        return self.pieces.get(int(token_id))
 
 
-class _DummyTextEncoder(torch.nn.Module):
-    def __init__(self, hidden, projection=None):
+class _DummyQwen(torch.nn.Module):
+    def __init__(self, hidden=8):
         super().__init__()
-        self.embedding = torch.nn.Embedding(49408, hidden)
-        self.projection = (
-            None if projection is None else torch.nn.Linear(hidden, projection)
+        self.embedding = torch.nn.Embedding(512, hidden)
+        self.seen: dict = {}
+
+    def forward(
+        self, input_ids, attention_mask=None, output_hidden_states=False  # noqa: ARG002
+    ):
+        self.seen = dict(input_ids=input_ids, attention_mask=attention_mask)
+        return SimpleNamespace(last_hidden_state=self.embedding(input_ids) + 1.0)
+
+
+class _DummyConditioner(torch.nn.Module):
+    def __init__(self, hidden=8, dim=12):
+        super().__init__()
+        self.embed = torch.nn.Embedding(64, dim)
+        self.proj = torch.nn.Linear(hidden, dim)
+        self.seen: dict = {}
+
+    def forward(
+        self,
+        source_hidden_states,
+        target_input_ids,
+        target_attention_mask=None,
+        source_attention_mask=None,
+    ):
+        self.seen = dict(
+            source_hidden_states=source_hidden_states,
+            source_attention_mask=source_attention_mask,
+            target_input_ids=target_input_ids,
         )
-
-    def forward(self, input_ids, output_hidden_states=False):  # noqa: ARG002
-        self.seen_input_ids = input_ids
-        hidden = self.embedding(input_ids)
-        output = SimpleNamespace(
-            hidden_states=[hidden, hidden, hidden], last_hidden_state=hidden
-        )
-        if self.projection is not None:
-            output.text_embeds = self.projection(hidden.mean(1))
-        return output
+        context = self.proj(source_hidden_states).mean(1, keepdim=True)
+        out = self.embed(target_input_ids) + context
+        if target_attention_mask is not None:
+            out = out * target_attention_mask.unsqueeze(-1).to(out.dtype)
+        return torch.nn.functional.pad(out, (0, 0, 0, MAX_TOKENS - out.shape[1]))
 
 
-def _block_variance(x: torch.Tensor, stride: int) -> float:
-    if stride >= min(x.shape[-2:]):
-        return x.mean(dim=(2, 3)).pow(2).mean().item()
-    return torch.nn.functional.avg_pool2d(x, stride).pow(2).mean().item()
-
-
-def test_lowfreq_noise(scheduler):
-    print("\n--- low-frequency noise prior ---")
-    latents = torch.zeros(6, 4, 128, 128)
-    noise = lowfreq_noise(latents)
-
-    check("shape preserved", noise.shape == latents.shape, str(tuple(noise.shape)))
-    check("dtype preserved", noise.dtype == latents.dtype)
-
-    rms = noise.pow(2).flatten(1).mean(1).sqrt()
-    check(
-        "per-sample RMS is 1 (variance invariant held)",
-        torch.allclose(rms, torch.ones_like(rms), atol=1e-4),
-        f"rms={[round(v, 5) for v in rms.tolist()[:3]]}",
-    )
-
-    terminal = scheduler.alphas_cumprod[-1].item()
-    check(
-        "TERMINAL_LEAK is the t=999 signal/noise amplitude ratio",
-        abs(TERMINAL_LEAK - (terminal / (1 - terminal)) ** 0.5) < 5e-4,
-        f"{TERMINAL_LEAK} vs {(terminal / (1 - terminal)) ** 0.5:.5f}",
-    )
-
+def _text_stack() -> TextStack:
     torch.manual_seed(0)
-    std = torch.tensor(LATENT_DC_STD).view(1, 4, 1, 1)
-    field = lowfreq_field((400, 4, 128, 128)) / std
-    profile = {s: _block_variance(field, s) for s in (8, 16, 32, 64, 128)}
-    targets = {s: v / MEASURED_DC_VARIANCE for s, v in MEASURED_BLOCK_VARIANCE.items()}
-    targets[128] = 1.0
-    worst = max(abs(profile[s] / targets[s] - 1.0) for s in targets)
-    check(
-        "the field reproduces the measured latent spectrum, stride 8 to DC",
-        worst < 0.12,
-        " ".join(f"s{s}:{profile[s]:.2f}/{targets[s]:.2f}" for s in targets),
-    )
-
-    for height, width in ((104, 152), (192, 80)):
-        odd = lowfreq_field((300, 4, height, width)) / std
-        dc = odd.mean(dim=(2, 3)).pow(2).mean().item()
-        check(
-            f"DC variance holds on a {width}x{height} latent",
-            abs(dc - 1.0) < 0.2,
-            f"{dc:.3f}",
-        )
-
-    bulk = torch.zeros(400, 4, 128, 128)
-    torch.manual_seed(1)
-    plain = lowfreq_noise(bulk, strength=0.0)
-    torch.manual_seed(1)
-    prior = lowfreq_noise(bulk)
-    check(
-        "strength=0 reduces to plain randn",
-        abs(plain.mean(dim=(2, 3)).var().item() - 1.0 / (128 * 128)) < 1e-5,
-    )
-
-    leak_dc = terminal * MEASURED_DC_VARIANCE
-    noise_dc = (1 - terminal) * (
-        prior.mean(dim=(2, 3)).pow(2).mean().item()
-        - plain.mean(dim=(2, 3)).pow(2).mean().item()
-    )
-    check(
-        "strength=1 puts the added DC noise at parity with the terminal-SNR leak",
-        0.7 < noise_dc / leak_dc < 1.4,
-        f"added/leak {noise_dc / leak_dc:.2f}x",
-    )
-
-    leak_mid = terminal * MEASURED_BLOCK_VARIANCE[8]
-    excess_mid = (1 - terminal) * (
-        _block_variance(prior, 8) - _block_variance(plain, 8)
-    )
-    check(
-        "mid frequencies stay near the leak too (the old pyramid put 35x)",
-        excess_mid / leak_mid < 2.0,
-        f"added/leak at stride 8 {excess_mid / leak_mid:.2f}x",
-    )
-    check(
-        "survives latents smaller than every level",
-        lowfreq_noise(torch.zeros(2, 4, 8, 6)).shape == (2, 4, 8, 6),
-    )
-    check(
-        "the measured constants cover every SDXL latent channel",
-        len(LATENT_MEAN) == len(LATENT_DC_STD) == 4,
+    return TextStack(
+        tokenizer=_DummyQwenTokenizer(),
+        t5_tokenizer=_DummyT5Tokenizer(),
+        encoder=_DummyQwen(),
+        conditioner=_DummyConditioner(),
     )
 
 
-def test_min_snr(scheduler):
+def test_min_snr():
     print("\n--- min_snr_weight ---")
-    t = torch.tensor([1, 100, 364, 628, 958])
-    weight = min_snr_weight(scheduler.alphas_cumprod, t, 5.0)
+    sigma = torch.tensor([0.003, 0.05, 0.2, 0.31, 0.6, 0.99])
+    weight = min_snr_weight(sigma, 5.0)
+    snr = ((1 - sigma) / sigma) ** 2
+    raw = (5.0 / snr).clamp(max=1.0)
 
     check(
         "batch mean is 1",
@@ -316,85 +319,91 @@ def test_min_snr(scheduler):
         f"mean={weight.mean():.6f}",
     )
     check(
-        "high-SNR steps downweighted, low-SNR steps left flat",
-        weight[0] < weight[1] < weight[2]
-        and abs(weight[2].item() - weight[4].item()) < 1e-6,
-        f"t=1:{weight[0]:.4f} t=100:{weight[1]:.4f} "
-        f"t=364:{weight[2]:.4f} t=958:{weight[4]:.4f}",
+        "the weight is min(SNR, gamma) / SNR on the velocity loss",
+        torch.allclose(weight, raw / raw.mean(), atol=1e-6),
     )
-
-    late = min_snr_weight(scheduler.alphas_cumprod, torch.tensor([1, 364]), 5.0)
     check(
-        "late segment 627x SNR span compressed",
+        "high-SNR steps downweighted, low-SNR steps left flat",
+        weight[0] < weight[1] < weight[2] < weight[3]
+        and abs(weight[3].item() - weight[5].item()) < 1e-6,
+        " ".join(f"{s:.3f}:{w:.4f}" for s, w in zip(sigma.tolist(), weight.tolist())),
+    )
+    late = min_snr_weight(sigma_for_t(torch.tensor([1.0, 364.0])), 5.0)
+    check(
+        "the late segment's SNR span is compressed",
         (late[1] / late[0]).item() > 50,
         f"ratio={(late[1] / late[0]).item():.1f}x",
     )
 
 
-def test_loss_weighting(scheduler):
+def test_loss_weighting():
     print("\n--- loss weighting ---")
-    unet = _DummyUNet()
-    noisy = torch.randn(4, 4, 16, 16)
-    noise = torch.randn(4, 4, 16, 16)
-    embeddings = torch.randn(4, 154, 2048)
-    added_cond = {"text_embeds": torch.randn(4, 1280), "time_ids": torch.zeros(4, 6)}
-    t = torch.full((4,), 300, dtype=torch.long)
+    model = _DummyTransformer()
+    torch.manual_seed(1)
+    latents = torch.randn(4, CHANNELS, 16, 16)
+    noise = torch.randn(4, CHANNELS, 16, 16)
+    sigma = torch.tensor([0.9, 0.7, 0.5, 0.3])
+    noisy = add_noise(latents, noise, sigma)
+    embeddings = torch.randn(4, MAX_TOKENS, 24)
 
     def loss_for(mask_value):
-        torch.manual_seed(1)
         return compute_diffusion_loss(
-            unet,
+            model,
             noisy,
-            t,
+            sigma,
             embeddings,
             noise,
-            added_cond_kwargs=added_cond,
+            latents,
             mask=torch.full((4, 1, 16, 16), mask_value),
             bg_weight=0.25,
         ).item()
 
     sparse, dense = loss_for(0.05), loss_for(0.95)
+    seen = model.seen
     check(
-        "added_cond_kwargs reaches the UNet",
-        unet.seen_added_cond is added_cond,
-        str(unet.seen_added_cond if isinstance(unet.seen_added_cond, str) else "dict"),
+        "the transformer gets 5D latents, per-sample sigma, the text and a zero mask",
+        tuple(seen["hidden_states"].shape) == (4, CHANNELS, 1, 16, 16)
+        and torch.allclose(seen["timestep"].float(), sigma, atol=4e-3)
+        and seen["encoder_hidden_states"].shape == embeddings.shape
+        and tuple(seen["padding_mask"].shape) == (1, 1, 16, 16)
+        and not bool(seen["padding_mask"].any())
+        and seen["return_dict"] is False,
     )
-
-    chunk_mask = torch.ones(4, 154)
-    compute_diffusion_loss(
-        unet,
-        noisy,
-        t,
-        embeddings,
-        noise,
-        added_cond_kwargs=added_cond,
-        encoder_attention_mask=chunk_mask,
-    )
-    check("encoder_attention_mask reaches the UNet", unet.seen_mask is chunk_mask)
     check(
         "loss scale no longer tracks mask coverage",
         abs(sparse - dense) < 1e-5,
         f"sparse={sparse:.6f} dense={dense:.6f}",
     )
+
+    scale = compute_spatial_noise_scale(torch.rand(4, 1, 16, 16), sigma)
+    target = noise * scale - latents
+    oracle = _DummyTransformer(oracle=target)
+    exact = compute_diffusion_loss(
+        oracle, noisy, sigma, embeddings, noise, latents, noise_scale=scale
+    ).item()
+    unscaled = compute_diffusion_loss(
+        oracle, noisy, sigma, embeddings, noise, latents
+    ).item()
     check(
-        "unnormalized weighting would have differed 4x",
-        abs((0.25 + 0.05) / (0.25 + 0.95) - 0.25) < 1e-9,
+        "the target is the velocity noise * noise_scale - latents",
+        exact < 1e-10 < unscaled,
+        f"{exact:.2e} vs {unscaled:.2e}",
     )
 
     mask = torch.rand(4, 1, 16, 16)
     loss = compute_diffusion_loss(
-        unet,
+        model,
         noisy,
-        t,
+        sigma,
         embeddings,
         noise,
+        latents,
         mask=mask,
         bg_weight=0.25,
-        alphas_cumprod=scheduler.alphas_cumprod,
         snr_gamma=5.0,
     )
     loss.backward()
-    grad = unet.conv.weight.grad
+    grad = model.conv.weight.grad
     check(
         "loss backward reaches parameters",
         grad is not None and grad.abs().sum() > 0,
@@ -402,7 +411,7 @@ def test_loss_weighting(scheduler):
     check(
         "snr_gamma=0 path still works",
         compute_diffusion_loss(
-            unet, noisy, t, embeddings, noise, mask=mask, snr_gamma=0.0
+            model, noisy, sigma, embeddings, noise, latents, mask=mask, snr_gamma=0.0
         ).item()
         > 0,
     )
@@ -445,36 +454,26 @@ def test_bucket_sampler():
 
 def test_conditioning_augmentation():
     print("\n--- conditioning augmentation ---")
-    embeddings = torch.randn(8, 154, 2048)
-    pooled = torch.randn(8, 1280)
-    content = torch.ones(8, 154)
-    empty = torch.zeros(1, 154, 2048)
-    empty_pooled = torch.zeros(1, 1280)
+    embeddings = torch.randn(8, MAX_TOKENS, 32)
+    content = torch.ones(8, MAX_TOKENS)
+    empty = torch.zeros(1, MAX_TOKENS, 32)
 
-    dropped, dropped_pooled, dropped_content = apply_conditioning_augmentation(
+    dropped, dropped_content = apply_conditioning_augmentation(
         embeddings,
-        pooled,
         content,
         empty,
-        empty_pooled,
         argparse.Namespace(
             cond_dropout_prob=1.0, cond_partial_prob=0.0, cond_partial_max=0.6
         ),
     )
     check("full dropout gives the empty embedding", dropped.abs().max() < 1e-6)
-    check(
-        "full dropout also empties the pooled embedding",
-        dropped_pooled.abs().max() < 1e-6,
-    )
     check("full dropout zeroes the content mask", dropped_content.abs().max() < 1e-6)
 
     torch.manual_seed(3)
-    partial, partial_pooled, partial_content = apply_conditioning_augmentation(
+    partial, partial_content = apply_conditioning_augmentation(
         embeddings,
-        pooled,
         content,
         empty,
-        empty_pooled,
         argparse.Namespace(
             cond_dropout_prob=0.0, cond_partial_prob=1.0, cond_partial_max=0.6
         ),
@@ -489,45 +488,18 @@ def test_conditioning_augmentation():
         "content mask scaled by the same factor",
         torch.allclose(partial_content[:, 0], scales, atol=1e-3),
     )
-    check(
-        "pooled embedding is lerped by the same factor",
-        torch.allclose((partial_pooled / pooled).flatten(1).mean(1), scales, atol=1e-2),
-    )
 
-    same, same_pooled, same_content = apply_conditioning_augmentation(
+    same, same_content = apply_conditioning_augmentation(
         embeddings,
-        pooled,
         content,
         empty,
-        empty_pooled,
         argparse.Namespace(
             cond_dropout_prob=0.0, cond_partial_prob=0.0, cond_partial_max=0.6
         ),
     )
     check(
         "both disabled is a no-op",
-        torch.equal(same, embeddings)
-        and torch.equal(same_pooled, pooled)
-        and torch.equal(same_content, content),
-    )
-
-
-def test_predict_x0(scheduler):
-    print("\n--- scheduler: predict_x0 inverts add_noise ---")
-    grid = scheduler.timesteps
-    reference = torch.randn(3, 4, 16, 16)
-    noise = torch.randn(3, 4, 16, 16)
-    t_end = grid[10].unsqueeze(0).expand(3)
-
-    x_t = scheduler.add_noise(reference, noise, t_end)
-    recovered = scheduler.predict_x0(x_t, noise, t_end)
-
-    error_x0 = (recovered - reference).pow(2).mean().item()
-    error_xt = (x_t - reference).pow(2).mean().item()
-    check(
-        "predict_x0 recovers the reference where raw x_t does not",
-        error_x0 < 1e-8 < error_xt,
-        f"err(x0_pred)={error_x0:.2e} err(x_t)={error_xt:.3f} t={int(t_end[0])}",
+        torch.equal(same, embeddings) and torch.equal(same_content, content),
     )
 
 
@@ -557,84 +529,26 @@ def test_sampler_parity():
         "sampler.adapter_weights matches the reference copy across the schedule",
         all(adapter_weights(i, 0.8) == ref_weights(i, 0.8) for i in range(30)),
     )
+    check(
+        "the final step runs with every adapter off",
+        step_adapter_weights(NUM_INFERENCE_STEPS - 1, NUM_INFERENCE_STEPS, 1.0)
+        == [0.0, 0.0, 0.0]
+        and step_adapter_weights(5, NUM_INFERENCE_STEPS, 1.0) == adapter_weights(5),
+    )
 
-    def ref_prior_latents(shape, generators, device, dtype, init_sigma, lf=1.0):
-        def ref_field(shape, generator, device):
-            batch, channels, height, width = shape
-            field = PRIOR_DC * torch.randn(
-                (batch, channels, 1, 1), generator=generator, device=device
-            )
-            field = field.expand(batch, channels, height, width)
-            for stride, amplitude in PRIOR_LEVELS:
-                low = torch.randn(
-                    (batch, channels, -(-height // stride), -(-width // stride)),
-                    generator=generator,
-                    device=device,
-                )
-                field = field + amplitude * torch.nn.functional.interpolate(
-                    low, size=(height, width), mode="bilinear", align_corners=False
-                )
-            std = torch.tensor(LATENT_DC_STD[:channels], device=device)
-            return field * std.view(1, channels, 1, 1)
-
-        batch, channels, height, width = shape
-        sigma = max(init_sigma**2 - 1.0, 0.0) ** 0.5
-        deviation = (1.0 + NOISE_LF_STRENGTH * (TERMINAL_LEAK * sigma) ** 2) ** 0.5
-        mean = torch.tensor(LATENT_MEAN[:channels], device=device).view(
-            1, channels, 1, 1
-        )
-        samples = []
-        for index in range(batch):
-            generator = generators[index]
-            noise = torch.randn(
-                (1, channels, height, width),
-                generator=generator,
-                device=device,
-                dtype=torch.float32,
-            )
-            if lf > 0.0:
-                field = ref_field((1, channels, height, width), generator, device)
-                noise = noise + lf * (mean + deviation * field) / init_sigma
-            samples.append(noise)
-        return torch.cat(samples).to(dtype)
-
-    shape = (2, 4, 64, 48)
-    matches = True
-    for lf in (0.0, 0.5, 1.0):
-        mine = prior_latents(
-            shape,
-            [torch.Generator().manual_seed(7 + i) for i in range(shape[0])],
-            "cpu",
-            torch.float32,
-            init_sigma=INIT_SIGMA,
-            lf=lf,
-        )
-        theirs = ref_prior_latents(
-            shape,
-            [torch.Generator().manual_seed(7 + i) for i in range(shape[0])],
-            "cpu",
-            torch.float32,
-            init_sigma=INIT_SIGMA,
-            lf=lf,
-        )
-        matches = matches and bool(torch.equal(mine, theirs))
-    check("sampler.prior_latents matches the reference copy across lf", matches)
-
+    shape = (2, CHANNELS, 64, 48)
     plain = prior_latents(
-        shape,
-        [torch.Generator().manual_seed(3 + i) for i in range(shape[0])],
-        "cpu",
-        torch.float32,
-        init_sigma=INIT_SIGMA,
-        lf=0.0,
+        shape, [torch.Generator().manual_seed(3 + i) for i in range(2)], "cpu"
     )
     reference = torch.cat(
         [
-            torch.randn((1, 4, 64, 48), generator=torch.Generator().manual_seed(3 + i))
+            torch.randn(
+                (1, CHANNELS, 64, 48), generator=torch.Generator().manual_seed(3 + i)
+            )
             for i in range(2)
         ]
     )
-    check("lf=0 is exactly the generator's plain randn", torch.equal(plain, reference))
+    check("prior_latents is each seed's plain randn", torch.equal(plain, reference))
 
     def original_lie(schedule, timestep, offset, gamma):
         last = len(schedule) - 1
@@ -653,7 +567,7 @@ def test_sampler_parity():
             (1.0 - told) * last % 1.0,
         )
 
-    schedule = make_scheduler().timesteps.float()
+    schedule = sampling_sigmas(NUM_INFERENCE_STEPS)[:NUM_INFERENCE_STEPS]
     same = all(
         torch.allclose(
             lied_timestep(schedule, index, offset, gamma),
@@ -662,7 +576,7 @@ def test_sampler_parity():
         for offset, gamma in ((0.0, 0.8), (0.1, 1.0), (-0.2, 1.5))
         for index in range(len(schedule))
     )
-    check("lied_timestep reproduces the original lie_about_noise", same)
+    check("lied_timestep reproduces the original lie_about_noise on sigmas", same)
 
     def ref_early_weight(step_index, lo, hi):
         step_progress = 1.0 - step_index / (NUM_INFERENCE_STEPS - 1)
@@ -681,58 +595,45 @@ def test_sampler_parity():
         ),
     )
 
-    def ref_cond_noise_plan(positive, positive_pooled, seeds, sigma):
+    def ref_cond_noise_plan(positive, seeds, sigma, valid):
         if sigma <= 0.0:
-            return lambda step_index: (positive, positive_pooled)  # noqa: ARG005
-        noise, pooled_noise = [], []
+            return lambda step_index: positive  # noqa: ARG005
+        noise = []
         for row, row_seed in enumerate(seeds):
             generator = torch.Generator(device=positive.device).manual_seed(
                 row_seed ^ COND_NOISE_SALT
             )
             noise.append(
                 rms_scaled_noise(
-                    positive[row : row + 1], sigma, generator, split=HIDDEN_SPLIT
+                    positive[row : row + 1], sigma, generator, valid=valid[row][None]
                 )
             )
-            pooled_noise.append(
-                rms_scaled_noise(positive_pooled[row : row + 1], sigma, generator)
-            )
         embed_noise = torch.cat(noise)
-        pooled_offset = torch.cat(pooled_noise)
 
         def positive_at(step_index):
             weight = ref_early_weight(step_index, COND_LO, COND_HI)
             if weight == 0.0:
-                return positive, positive_pooled
-            return (
-                positive + weight * embed_noise,
-                positive_pooled + weight * pooled_offset,
-            )
+                return positive
+            return positive + weight * embed_noise
 
         return positive_at
 
     torch.manual_seed(11)
-    positive = torch.randn(1, 77, 2048).expand(3, -1, -1)
-    pooled = torch.randn(1, POOLED_DIM).expand(3, -1)
+    positive = torch.randn(1, MAX_TOKENS, 32).expand(3, -1, -1)
+    valid = torch.zeros(3, MAX_TOKENS, dtype=torch.bool)
+    valid[:, :30] = True
     seeds = [47, 48, 49]
     mine = cond_noise_plan(
-        positive, pooled, seeds, NUM_INFERENCE_STEPS, 0.4, COND_LO, COND_HI
+        positive, seeds, NUM_INFERENCE_STEPS, 0.4, COND_LO, COND_HI, valid
     )
-    theirs = ref_cond_noise_plan(positive, pooled, seeds, 0.4)
+    theirs = ref_cond_noise_plan(positive, seeds, 0.4, valid)
     check(
         "sampler.cond_noise_plan matches the reference copy at every step",
-        all(
-            torch.equal(mine(i)[0], theirs(i)[0])
-            and torch.equal(mine(i)[1], theirs(i)[1])
-            for i in range(NUM_INFERENCE_STEPS)
-        ),
+        all(torch.equal(mine(i), theirs(i)) for i in range(NUM_INFERENCE_STEPS)),
     )
 
-    def ref_pg_grid(height, width, space):
-        if space == "latent":
-            return max(1, height // PG_POOL), max(1, width // PG_POOL)
-        scale = PG_SEMANTIC_SIDE / min(height, width)
-        return max(1, round(height * scale)), max(1, round(width * scale))
+    def ref_pg_grid(height, width):
+        return max(1, height // PG_POOL), max(1, width // PG_POOL)
 
     def ref_flat(coarse):
         return coarse.flatten(1)
@@ -764,15 +665,11 @@ def test_sampler_parity():
 
     sizes = [(152, 104), (128, 128), (104, 152), (96, 168)]
     check(
-        "sampler.pg_grid matches the reference copy in both spaces",
-        all(
-            pg_grid(h, w, space) == ref_pg_grid(h, w, space)
-            for h, w in sizes
-            for space in PG_SPACES
-        ),
+        "sampler.pg_grid matches the reference copy",
+        all(pg_grid(h, w, "latent") == ref_pg_grid(h, w) for h, w in sizes),
     )
 
-    x0 = torch.randn(4, 4, 152, 104)
+    x0 = torch.randn(4, CHANNELS, 152, 104)
     latent_grid = pg_grid(152, 104, "latent")
     gap = (
         (repulsion(x0, latent_grid) - ref_repulsion(x0, latent_grid)).abs().max().item()
@@ -784,7 +681,7 @@ def test_sampler_parity():
     )
 
     torch.manual_seed(11)
-    projection = torch.randn(4 * 6 * 4, 16)
+    projection = torch.randn(CHANNELS * 6 * 4, 16)
 
     def toy(coarse):
         return torch.nn.functional.normalize(
@@ -1002,7 +899,7 @@ def test_base_reuse():
     print("\n--- eval: reusing a prior base pass ---")
     prompts = ["a girl", "a boy"]
     seeds = [[1000, 1001], [1100, 1101]]
-    args = {"guidance": 7.0, "strength": 0.8, "adapter_path": "a", "base_from": ""}
+    args = {"guidance": 4.0, "strength": 0.8, "adapter_path": "a", "base_from": ""}
     prior = {"prompts": prompts, "seed_list": seeds, "args": dict(args)}
 
     candidate = dict(args, strength=1.0, adapter_path="b", base_from="x")
@@ -1030,10 +927,10 @@ def test_base_reuse():
     )
     check(
         "a prior that predates a flag pairs with that flag's default",
-        reusable_base(prior, dict(args, latent_lf=1.0), prompts, seeds) is prior,
+        reusable_base(prior, dict(args, cond_sigma=0.0), prompts, seeds) is prior,
     )
     try:
-        reusable_base(prior, dict(args, latent_lf=0.5), prompts, seeds)
+        reusable_base(prior, dict(args, cond_sigma=0.5), prompts, seeds)
         late_flag_refused = False
     except ValueError:
         late_flag_refused = True
@@ -1055,6 +952,12 @@ def test_base_reuse():
         "a prior with no recorded negative is refused against any other negative",
         negative_refused,
     )
+    try:
+        reusable_base(prior, dict(args, base_model=MODEL_ID), prompts, seeds)
+        model_refused = False
+    except ValueError:
+        model_refused = True
+    check("an SDXL-era prior is refused as an Anima base row", model_refused)
 
     colours = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
     top = [Image.new("RGB", (8, 12), (9, 9, 9)) for _ in colours]
@@ -1144,13 +1047,15 @@ def _lora_state(model) -> dict:
 def test_cond_noise():
     print("\n--- sampler: per-seed conditioning noise ---")
     torch.manual_seed(0)
-    positive = torch.randn(1, 77, 2048).expand(3, -1, -1)
-    pooled = torch.randn(1, POOLED_DIM).expand(3, -1)
+    positive = torch.zeros(1, MAX_TOKENS, 32)
+    positive[:, :40] = torch.randn(1, 40, 32)
+    positive = positive.expand(3, -1, -1)
+    valid = torch.zeros(3, MAX_TOKENS, dtype=torch.bool)
+    valid[:, :40] = True
     steps = NUM_INFERENCE_STEPS
 
-    off = cond_noise_plan(positive, pooled, [1, 2, 3], steps, 0.0, 0.6, 0.9)
-    emb, pool = off(0)
-    check("sigma 0 returns the prompt unchanged", emb is positive and pool is pooled)
+    off = cond_noise_plan(positive, [1, 2, 3], steps, 0.0, 0.6, 0.9, valid)
+    check("sigma 0 returns the prompt unchanged", off(0) is positive)
 
     weights = [early_weight(i, steps, 0.6, 0.9) for i in range(steps)]
     check(
@@ -1161,56 +1066,39 @@ def test_cond_noise():
         str([round(w, 2) for w in weights[:14]]),
     )
 
-    plan = cond_noise_plan(positive, pooled, [5, 7, 9], steps, 0.5, 0.6, 0.9)
-    alone = cond_noise_plan(positive[:1], pooled[:1], [7], steps, 0.5, 0.6, 0.9)
-    emb0, pool0 = plan(0)
+    plan = cond_noise_plan(positive, [5, 7, 9], steps, 0.5, 0.6, 0.9, valid)
+    alone = cond_noise_plan(positive[:1], [7], steps, 0.5, 0.6, 0.9, valid[:1])
+    emb0 = plan(0)
     check(
         "a seed's noise does not depend on its batch partners",
-        torch.equal(emb0[1:2], alone(0)[0]) and torch.equal(pool0[1:2], alone(0)[1]),
+        torch.equal(emb0[1:2], alone(0)),
     )
+    check("different seeds get different noise", not torch.equal(emb0[0], emb0[2]))
     check(
-        "different seeds get different noise",
-        not torch.equal(emb0[0], emb0[2]),
+        "padding tokens are never perturbed",
+        torch.equal(emb0[:, 40:], positive[:, 40:]),
     )
-    check("the pooled embedding is perturbed with it", not torch.equal(pool0, pooled))
-    rel = ((emb0 - positive).norm() / positive.norm()).item()
-    check("noise RMS is sigma times the prompt's", abs(rel - 0.5) < 0.02, f"{rel:.3f}")
-    emb_late, pool_late = plan(steps - 1)
+    rel = ((emb0[:, :40] - positive[:, :40]).norm() / positive[:, :40].norm()).item()
     check(
-        "the late steps see the clean prompt",
-        emb_late is positive and pool_late is pooled,
+        "noise RMS is sigma times the prompt's over its valid tokens",
+        abs(rel - 0.5) < 0.02,
+        f"{rel:.3f}",
     )
+    check("the late steps see the clean prompt", plan(steps - 1) is positive)
     mid = 8
     w = early_weight(mid, steps, 0.6, 0.9)
     check(
         "the ramp scales the same noise",
-        torch.allclose(plan(mid)[0] - positive, w * (emb0 - positive), atol=1e-5),
+        torch.allclose(plan(mid) - positive, w * (emb0 - positive), atol=1e-5),
         f"w={w:.3f}",
     )
 
 
-def _euler_30() -> Any:
-    from diffusers import EulerDiscreteScheduler
-
-    scheduler: Any = EulerDiscreteScheduler(
-        beta_start=0.00085,
-        beta_end=0.012,
-        beta_schedule="scaled_linear",
-        timestep_spacing="leading",
-        steps_offset=1,
-        prediction_type="epsilon",
-    )
-    scheduler.set_timesteps(NUM_INFERENCE_STEPS)
-    return scheduler
-
-
 def test_particle_guidance():
-    from diffusers import DDPMScheduler, EulerDiscreteScheduler
-
     print("\n--- sampler: particle guidance ---")
     torch.manual_seed(0)
     pool = torch.nn.functional.adaptive_avg_pool2d
-    x0 = torch.randn(5, 4, 32, 48)
+    x0 = torch.randn(5, CHANNELS, 32, 48)
     push = repulsion(x0, (4, 6))
 
     check("a lone image gets no push", not repulsion(x0[:1], (4, 6)).any())
@@ -1251,7 +1139,7 @@ def test_particle_guidance():
 
     rows = torch.arange(32).view(-1, 1)
     cols = torch.arange(48).view(1, -1)
-    checker = ((rows + cols) % 2 * 2 - 1).float().expand(4, -1, -1)
+    checker = ((rows + cols) % 2 * 2 - 1).float().expand(CHANNELS, -1, -1)
     detailed = x0.clone()
     detailed[0] += checker
     gap = (repulsion(detailed, (4, 6)) - push).abs().max().item()
@@ -1266,7 +1154,7 @@ def test_particle_guidance():
     dist2 = diff.pow(2).sum(-1)
     kernel = torch.exp(-dist2 / (dist2[off].median() / torch.log(torch.tensor(5.0))))
     analytic = torch.nn.functional.interpolate(
-        (kernel[:, :, None] * diff).sum(1).view(5, 4, 4, 6),
+        (kernel[:, :, None] * diff).sum(1).view(5, CHANNELS, 4, 6),
         size=(32, 48),
         mode="bilinear",
         align_corners=False,
@@ -1278,82 +1166,34 @@ def test_particle_guidance():
         gap < 1e-4,
         f"{gap:.2e}",
     )
-
     check(
-        "the latent grid pools by 8 and the semantic grid keeps aspect at short side 28",
-        pg_grid(152, 104, "latent") == (19, 13)
-        and pg_grid(152, 104, "semantic") == (41, 28)
-        and pg_grid(104, 152, "semantic") == (28, 41),
-        f"{pg_grid(152, 104, 'latent')} {pg_grid(152, 104, 'semantic')}",
+        "the latent grid pools by 8",
+        pg_grid(152, 104, "latent") == (19, 13) and PG_SPACES == ("latent",),
+        str(pg_grid(152, 104, "latent")),
     )
 
-    weight = torch.randn(16, 4, 3, 3)
-
-    def toy(coarse):
-        mapped = torch.tanh(torch.nn.functional.conv2d(coarse, weight, padding=1))
-        return torch.nn.functional.normalize(mapped.mean((-2, -1)), dim=-1)
-
-    def toy_pooled(latents):
-        return toy(pool(latents, (4, 6)))
-
-    toy_push = repulsion(x0, (4, 6), toy)
-    k0, k1, d0, d1 = potential(toy_pooled, x0, 0.01 * toy_push)
-    check(
-        "through a nonlinear embedder the push still lowers the potential and spreads",
-        k1 < k0 and d1 > d0 and toy_push.isfinite().all().item(),
-        f"kernel {k0:.4f} -> {k1:.4f}, distance {d0:.4f} -> {d1:.4f}",
-    )
-
-    steps = NUM_INFERENCE_STEPS
-    sample = 14.0 * torch.randn(3, 4, 16, 24)
-    eps = torch.randn(3, 4, 16, 24)
-    plain, guided = _euler_30(), _euler_30()
-    first = plain.timesteps[0]
-    with particle_guidance(SimpleNamespace(scheduler=guided), steps, 0.3, 0.5, 0.75):
-        _, guided_x0 = guided.step(eps, first, sample, return_dict=False)
-    _, plain_x0 = plain.step(eps, first, sample, return_dict=False)
-    moved = guided_x0 - plain_x0
+    x = 3.0 * torch.randn(3, CHANNELS, 16, 24)
+    velocity = torch.randn(3, CHANNELS, 16, 24)
+    sigma = 0.9
+    shift = particle_shift(x, velocity, sigma, 1.0, 0.3)
+    plain_x0 = x - sigma * velocity
+    guided_x0 = x - sigma * (velocity - shift)
     expected = 0.3 * repulsion(plain_x0, pg_grid(16, 24, "latent"))
     check(
-        "the first step moves the x0 estimate by strength times the push",
-        torch.allclose(moved, expected, atol=1e-4),
-        f"max err {(moved - expected).abs().max().item():.2e}",
+        "a guided step moves the x0 estimate by exactly strength times the push",
+        torch.allclose(guided_x0 - plain_x0, expected, atol=1e-4),
+        f"max err {(guided_x0 - plain_x0 - expected).abs().max().item():.2e}",
     )
     check(
-        "the scheduler's own step is back after the block",
-        getattr(guided.step, "__func__", None) is EulerDiscreteScheduler.step,
+        "a zero window weight leaves the velocity alone",
+        not particle_shift(x, velocity, sigma, 0.0, 0.3).any(),
     )
-
-    plain, guided = _euler_30(), _euler_30()
-    late = plain.timesteps[steps - 5]
-    with particle_guidance(SimpleNamespace(scheduler=guided), steps, 0.3, 0.5, 0.75):
-        guided_prev, _ = guided.step(eps, late, sample, return_dict=False)
-    plain_prev, _ = plain.step(eps, late, sample, return_dict=False)
-    check("late steps are untouched", torch.equal(guided_prev, plain_prev))
-
-    untouched = _euler_30()
-    with particle_guidance(SimpleNamespace(scheduler=untouched), steps, 0.0, 0.5, 0.75):
-        check("strength 0 leaves the scheduler alone", "step" not in vars(untouched))
-
     try:
-        with particle_guidance(
-            SimpleNamespace(scheduler=DDPMScheduler()), steps, 0.3, 0.5, 0.75
-        ):
-            pass
+        pg_grid(16, 24, "semantic")
         refused = False
     except ValueError:
         refused = True
-    check("a scheduler that is not epsilon Euler is refused", refused)
-
-    try:
-        with particle_guidance(
-            SimpleNamespace(scheduler=_euler_30()), steps, 0.3, 0.5, 0.75, "pixel"
-        ):
-            pass
-        refused = False
-    except ValueError:
-        refused = True
-    check("an unknown feature space is refused", refused)
+    check("a feature space that is not ported is refused", refused)
 
 
 def test_lora_resume():
@@ -1438,12 +1278,10 @@ def test_latent_cache_persistence():
 
     cached: list[dict] = [
         {
-            "latents": torch.randn(1, 4, 8, 6).half(),
-            "text_emb": torch.randn(1, 154, 16).half(),
-            "pooled": torch.randn(1, 8).half(),
-            "time_ids": torch.tensor([512.0, 384.0, 0.0, 16.0, 1216.0, 832.0]),
-            "token_content_mask": torch.rand(1, 154) > 0.5,
-            "token_valid": torch.ones(1, 154, dtype=torch.bool),
+            "latents": torch.randn(1, CHANNELS, 8, 6).half(),
+            "text_emb": torch.randn(1, 20, 16).bfloat16(),
+            "token_content_mask": (torch.rand(1, 20) > 0.5).float(),
+            "token_valid": torch.ones(1, 20, dtype=torch.bool),
             "bucket": (832, 1216),
         }
         for _ in range(3)
@@ -1468,77 +1306,6 @@ def test_latent_cache_persistence():
         all(isinstance(item["bucket"], tuple) for item in loaded)
         and BucketSampler(loaded, 1).buckets == [(832, 1216)],
     )
-
-
-def test_cache_chunk_trim():
-    print("\n--- cache: unused chunks are not stored ---")
-    full = MAX_CHUNKS * CHUNK_LENGTH
-
-    def encoded(two_chunk: bool):
-        valid = torch.zeros(1, full, dtype=torch.bool)
-        valid[:, : full if two_chunk else CHUNK_LENGTH] = True
-        content = (torch.rand(1, full) > 0.5).float() * valid.float()
-        return torch.randn(1, full, 16).half(), content, valid
-
-    short_emb, short_content, short_valid = encoded(False)
-    long_emb, long_content, long_valid = encoded(True)
-    short = compact_text(short_emb, short_content, short_valid)
-    long = compact_text(long_emb, long_content, long_valid)
-
-    check(
-        "a one-chunk caption is stored at one chunk",
-        all(short[k].shape[1] == CHUNK_LENGTH for k in short),
-        str({k: tuple(v.shape) for k, v in short.items()}),
-    )
-    check(
-        "a two-chunk caption is stored whole",
-        all(long[k].shape[1] == full for k in long),
-    )
-    check(
-        "a stored chunk owns only its own bytes",
-        short["text_emb"].untyped_storage().nbytes() == CHUNK_LENGTH * 16 * 2,
-        str(short["text_emb"].untyped_storage().nbytes()),
-    )
-
-    stored_full = {
-        "text_emb": short_emb,
-        "token_content_mask": short_content,
-        "token_valid": short_valid,
-    }
-    trimmed_pack = pack_text(*_reorder(stack_text([short, short], "cpu")))
-    full_pack = pack_text(*_reorder(stack_text([stored_full, stored_full], "cpu")))
-    check(
-        "a one-chunk batch packs identically trimmed or full",
-        trimmed_pack[1] is None
-        and full_pack[1] is None
-        and torch.equal(trimmed_pack[0], full_pack[0])
-        and torch.equal(trimmed_pack[2], full_pack[2]),
-    )
-
-    text_emb, content, valid = stack_text([short, long], "cpu")
-    check(
-        "a mixed batch stacks to the full token length",
-        text_emb.shape == (2, full, 16)
-        and content.shape == (2, full)
-        and valid.shape == (2, full),
-    )
-    check(
-        "the padded chunk is invalid, non-content and zero",
-        not bool(valid[0, CHUNK_LENGTH:].any())
-        and not bool(content[0, CHUNK_LENGTH:].any())
-        and not bool(text_emb[0, CHUNK_LENGTH:].any()),
-    )
-    _, mask, _ = pack_text(text_emb, valid, content)
-    full_valid = torch.cat([short_valid, long_valid])
-    check(
-        "a mixed batch masks exactly the short row's missing chunk",
-        mask is not None and torch.equal(mask.bool(), full_valid),
-    )
-
-
-def _reorder(stacked: tuple) -> tuple:
-    text_emb, content, valid = stacked
-    return text_emb, valid, content
 
 
 def test_curation():
@@ -1600,34 +1367,95 @@ def test_curation():
     )
 
 
-class _DummyVAE:
-    dtype = torch.float32
-    config = SimpleNamespace(scaling_factor=1.0)
+def _tiny_qwen_vae():
+    from diffusers import AutoencoderKLQwenImage
 
-    def decode(self, latents):
-        return SimpleNamespace(sample=latents.expand(-1, 3, -1, -1))
+    torch.manual_seed(0)
+    return AutoencoderKLQwenImage(
+        base_dim=8,
+        z_dim=CHANNELS,
+        dim_mult=[1, 2, 2],
+        num_res_blocks=1,
+        temperal_downsample=[False, True],
+        latents_mean=[0.1] * CHANNELS,
+        latents_std=[1.5] * CHANNELS,
+    )
 
 
 def test_straight_through_clamp():
-    print("\n--- RL: straight-through clamp in decode_pixels ---")
-    vae = _DummyVAE()
+    print("\n--- RL: straight-through clamp in the checkpointed decode ---")
+    vae = _tiny_qwen_vae()
+    with torch.no_grad():
+        vae.decoder.conv_out.weight.mul_(4.0)
+    start = torch.randn(2, CHANNELS, 6, 5)
 
-    saturated = torch.full((1, 1, 8, 8), 3.0, requires_grad=True)
-    saturated.clamp(-1.0, 1.0).sum().backward()
-    hard_grad = saturated.grad.abs().sum().item()
-
-    saturated_st = torch.full((1, 1, 8, 8), 3.0, requires_grad=True)
-    decode_pixels(vae, saturated_st).sum().backward()
-    st_grad = saturated_st.grad.abs().sum().item()
-
-    check("hard clamp kills gradient where the decoder saturates", hard_grad == 0.0)
-    check("straight-through preserves it", st_grad > 0.0, f"{st_grad:.3f}")
-
-    values = torch.linspace(-3.0, 3.0, 64).view(1, 1, 8, 8)
-    expected = values.expand(-1, 3, -1, -1).clamp(-1.0, 1.0)
+    decoded, latents = {}, {}
+    for checkpoint in (False, True):
+        latents[checkpoint] = start.clone().requires_grad_(True)
+        decoded[checkpoint] = decode_latents(
+            vae, latents[checkpoint], checkpoint=checkpoint
+        )
+    saturated = decoded[False].detach().abs() >= 1.0
+    fraction = saturated.float().mean().item()
     check(
-        "forward value equals the hard clamp",
-        torch.equal(decode_pixels(vae, values), expected),
+        "vae.decode clamps, and the stand-in saturates part of the image",
+        decoded[False].abs().max().item() <= 1.0 and 0.05 < fraction < 0.95,
+        f"{fraction:.0%} saturated",
+    )
+    check(
+        "forward value equals vae.decode's clamp",
+        torch.allclose(decoded[True].detach(), decoded[False].detach(), atol=1e-6),
+        f"max diff {(decoded[True] - decoded[False]).abs().max().item():.2e}",
+    )
+
+    grads = {}
+    for checkpoint in (False, True):
+        (decoded[checkpoint] * saturated).sum().backward()
+        grads[checkpoint] = latents[checkpoint].grad
+    plain_grad, st_grad = grads[False], grads[True]
+    check(
+        "vae.decode's clamp kills gradient on saturated pixels",
+        plain_grad is not None and plain_grad.abs().sum().item() == 0.0,
+    )
+    check(
+        "the checkpointed decode passes it through",
+        st_grad is not None and st_grad.abs().sum().item() > 0.0,
+        f"{st_grad.abs().sum().item() if st_grad is not None else 0.0:.3f}",
+    )
+
+
+def test_checkpointed_decode():
+    print("\n--- RL: checkpointed VAE decode ---")
+    vae = _tiny_qwen_vae()
+    start = torch.randn(2, CHANNELS, 6, 5)
+
+    results = []
+    for checkpoint in (False, True):
+        latents = start.clone().requires_grad_(True)
+        decoded = decode_latents(vae, latents, checkpoint=checkpoint)
+        (
+            decoded * torch.linspace(-1.0, 1.0, decoded.numel()).view_as(decoded)
+        ).sum().backward()
+        results.append((decoded.detach(), latents.grad))
+
+    (plain, plain_grad), (ckpt, ckpt_grad) = results
+    check(
+        "output keeps the 4x upsampled shape",
+        ckpt.shape == (2, 3, 24, 20),
+        f"{tuple(ckpt.shape)}",
+    )
+    check(
+        "checkpointed decode equals vae.decode",
+        torch.allclose(plain, ckpt, atol=1e-6),
+        f"max diff {(plain - ckpt).abs().max().item():.2e}",
+    )
+    check(
+        "latent gradients match where nothing saturates",
+        plain.abs().max().item() < 1.0
+        and plain_grad is not None
+        and ckpt_grad is not None
+        and plain_grad.abs().sum() > 0
+        and torch.allclose(plain_grad, ckpt_grad, atol=1e-6),
     )
 
 
@@ -1662,26 +1490,26 @@ def test_normalize_grad():
 def test_chain_lora_keys():
     print("\n--- chain: adapter key rewrite ---")
     named = [
-        ("down_blocks.0.attentions.0.attn1.to_q.lora_A.early.weight", torch.zeros(2)),
-        ("down_blocks.0.attentions.0.attn1.to_q.lora_B.early.weight", torch.zeros(2)),
-        ("down_blocks.0.attentions.0.attn1.to_q.lora_A.late.weight", torch.zeros(2)),
-        ("down_blocks.0.attentions.0.attn1.to_q.base_layer.weight", torch.zeros(2)),
+        ("transformer_blocks.0.attn1.to_q.lora_A.early.weight", torch.zeros(2)),
+        ("transformer_blocks.0.attn1.to_q.lora_B.early.weight", torch.zeros(2)),
+        ("transformer_blocks.0.attn1.to_q.lora_A.late.weight", torch.zeros(2)),
+        ("transformer_blocks.0.attn1.to_q.base_layer.weight", torch.zeros(2)),
     ]
-    unet = SimpleNamespace(named_parameters=lambda: iter(named))
+    model = SimpleNamespace(named_parameters=lambda: iter(named))
 
     with tempfile.TemporaryDirectory() as tmp:
-        count = save_chain_lora(unet, tmp, "early")
+        count = save_chain_lora(model, tmp, "early")
         from safetensors.torch import load_file
 
         keys = set(load_file(os.path.join(tmp, "early.safetensors")))
 
     check("only the requested adapter is written", count == 2, f"{count} tensors")
     check(
-        "keys match the flat adapter layout",
+        "keys match the flat adapter layout save_lora writes",
         keys
         == {
-            "unet.down_blocks.0.attentions.0.attn1.to_q.lora_A.weight",
-            "unet.down_blocks.0.attentions.0.attn1.to_q.lora_B.weight",
+            "transformer.transformer_blocks.0.attn1.to_q.lora_A.weight",
+            "transformer.transformer_blocks.0.attn1.to_q.lora_B.weight",
         },
         str(sorted(keys)[0]),
     )
@@ -1846,205 +1674,83 @@ def test_mask_normalization():
     )
 
 
-def test_noise_prior_match():
-    print("\n--- noise prior: trainer and sampler agree ---")
-    shape = (256, 4, 64, 64)
-    torch.manual_seed(2)
-
-    sigma = (INIT_SIGMA**2 - 1.0) ** 0.5
-    data = torch.tensor(LATENT_MEAN).view(1, 4, 1, 1) + lowfreq_field(shape)
-    training = data + sigma * lowfreq_noise(torch.zeros(shape))
-    inference = INIT_SIGMA * prior_latents(
-        shape,
-        [torch.Generator().manual_seed(500 + i) for i in range(shape[0])],
-        "cpu",
-        torch.float32,
-        init_sigma=INIT_SIGMA,
-    )
-
-    dc_train = training.mean(dim=(2, 3))
-    dc_infer = inference.mean(dim=(2, 3))
-    mean_gap = (dc_train.mean(0) - dc_infer.mean(0)).abs().max().item()
-    var_ratio = (dc_infer.var(0) / dc_train.var(0)).tolist()
-    check(
-        "inference x_T has the per-channel DC mean training x_T has",
-        mean_gap < 0.12,
-        f"max gap {mean_gap:.3f}",
-    )
-    check(
-        "inference x_T has the per-channel DC spread training x_T has",
-        all(0.7 < r < 1.4 for r in var_ratio),
-        f"ratios {[round(r, 2) for r in var_ratio]}",
-    )
-    check(
-        "deviation gain at the 30-step start sigma",
-        abs(prior_deviation(INIT_SIGMA) - 1.272) < 0.01,
-        f"{prior_deviation(INIT_SIGMA):.3f}",
-    )
-
-
-def test_dual_encoder_encoding():
-    print("\n--- SDXL prompt encoding ---")
-    torch.manual_seed(0)
-    tokenizers = [_DummyTokenizer(49407), _DummyTokenizer(0)]
-    encoders = [_DummyTextEncoder(768), _DummyTextEncoder(1280, projection=1280)]
-
-    prompts = ["a girl with long pink hair", "a quiet room"]
-    embeddings, pooled, content, valid = encode_prompt(
-        prompts, encoders, tokenizers, "cpu"
-    )
-
-    check(
-        "both encoders concatenate to cross_attention_dim 2048",
-        tuple(embeddings.shape) == (2, 154, 2048),
-        str(tuple(embeddings.shape)),
-    )
-    check(
-        "the split point separates the two encoders",
-        HIDDEN_SPLIT == 768 and embeddings.shape[-1] - HIDDEN_SPLIT == 1280,
-    )
-    check(
-        "pooled embedding is one 1280-vector per prompt",
-        tuple(pooled.shape) == (2, 1280),
-        str(tuple(pooled.shape)),
-    )
-    check(
-        "content mask still indexes the 154-token sequence",
-        tuple(content.shape) == (2, 154),
-        str(tuple(content.shape)),
-    )
-
-    check(
-        "BOS and EOS are excluded from the content mask",
-        content[0, 0] == 0 and content[0, 76] == 0 and content[0, 77] == 0,
-    )
-    check(
-        "stopwords are excluded and content words are kept",
-        content[0, 1:7].tolist() == [0.0, 1.0, 0.0, 1.0, 1.0, 1.0],
-        str(content[0, 1:7].tolist()),
-    )
-    check(
-        "padding and the unused second chunk contribute nothing",
-        content[0, 7:76].sum() == 0 and content[0, 77:].sum() == 0,
-    )
-
-    ids = encoders[1].seen_input_ids
-    check(
-        "EOS closes the content, before the padding",
-        ids[0, 0] == 49406
-        and ids[0, 7] == 49407
-        and (ids[0, 1:7] != 49407).all()
-        and (ids[0, 8:] == 0).all(),
-        str(ids[0, :10].tolist()),
-    )
-    check(
-        "an empty chunk is BOS, EOS, then padding only",
-        ids[1, 0] == 49406 and ids[1, 1] == 49407 and (ids[1, 2:] == 0).all(),
-        str(ids[1, :4].tolist()),
-    )
-
-    words = [f"word{i}" for i in range(75)]
-    short = " ".join(words)
-    long = " ".join(words + ["extra"] * 5)
-    _, pooled_short, _, _ = encode_prompt([short], encoders, tokenizers, "cpu")
-    _, pooled_long, _, _ = encode_prompt([long], encoders, tokenizers, "cpu")
-    check(
-        "pooled comes from the first chunk only",
-        torch.allclose(pooled_short, pooled_long, atol=1e-5),
-    )
-
-    check(
-        "a short prompt marks only its first chunk valid",
-        bool(valid[:, :CHUNK_LENGTH].all()) and not bool(valid[:, CHUNK_LENGTH:].any()),
-    )
-    check("a short batch packs to one chunk", active_chunks(valid) == 1)
-
-    mixed_emb, _, mixed_content, mixed_valid = encode_prompt(
-        [prompts[0], long], encoders, tokenizers, "cpu"
-    )
-    check(
-        "an 80-token prompt spills into the second chunk",
-        active_chunks(mixed_valid[1:]) == 2,
-    )
-
-    packed, mask, (packed_content,) = pack_chunks(embeddings, valid, content)
-    check(
-        "a one-chunk batch trims to 77 tokens and needs no mask",
-        packed.shape[1] == CHUNK_LENGTH and mask is None,
-        str(tuple(packed.shape)),
-    )
-    check(
-        "the content mask is trimmed alongside",
-        packed_content.shape[1] == CHUNK_LENGTH,
-    )
-
-    packed, mask, _ = pack_chunks(mixed_emb, mixed_valid, mixed_content)
-    check(
-        "a mixed batch keeps both chunks and masks the short row's empty one",
-        packed.shape[1] == 2 * CHUNK_LENGTH
-        and mask is not None
-        and float(mask[0, CHUNK_LENGTH:].sum()) == 0.0
-        and float(mask[1].sum()) == 2 * CHUNK_LENGTH,
-    )
-
-
 def test_capture_mask():
-    print("\n--- masked cross-attention equals trimmed cross-attention ---")
+    print("\n--- cross-attention capture on a Cosmos attention ---")
     from diffusers.models.attention_processor import Attention
+    from diffusers.models.transformers.transformer_cosmos import CosmosAttnProcessor2_0
 
     torch.manual_seed(4)
-    attn = Attention(query_dim=8, cross_attention_dim=6, heads=2, dim_head=4)
-    hidden = torch.randn(2, 5, 8)
-    context = torch.randn(2, 6, 6)
-    keep = torch.tensor([[1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 1]], dtype=torch.float32)
-    bias = ((1 - keep) * -10000.0).unsqueeze(1)
+    original: Any = CosmosAttnProcessor2_0()
+    attn = Attention(
+        query_dim=8,
+        cross_attention_dim=6,
+        heads=2,
+        dim_head=4,
+        qk_norm="rms_norm",
+        elementwise_affine=True,
+        processor=original,
+    )
+    toy = torch.nn.Module()
+    toy.attn2 = attn
+    hidden = torch.randn(2, 12, 8)
+    context = torch.randn(2, 5, 6)
+    content = torch.tensor([[1, 0, 1, 1, 0], [0, 1, 0, 0, 0]], dtype=torch.float32)
 
-    seen: list = []
-    processor = _CapturingProcessor(SimpleNamespace(absorb=seen.append))
+    capture = CrossAttentionCapture(toy, gain=1.5)
+    capture.set_context(content, (6, 8))
     with torch.no_grad():
-        masked = processor(
-            attn, hidden, encoder_hidden_states=context, attention_mask=bias
-        )
-        trimmed = processor(attn, hidden[:1], encoder_hidden_states=context[:1, :3])
-        full = processor(attn, hidden[1:], encoder_hidden_states=context[1:])
-    weights = seen[0].view(2, 2, 5, 6)
+        reference = attn(hidden, encoder_hidden_states=context)
+        with capture:
+            captured = attn(hidden, encoder_hidden_states=context)
+    check(
+        "the capturing processor returns the Cosmos processor's output",
+        torch.allclose(captured, reference, atol=1e-6),
+        f"max diff {(captured - reference).abs().max().item():.2e}",
+    )
+    check("the original processor is restored on exit", attn.processor is original)
 
+    norm_q: Any = attn.norm_q
+    norm_k: Any = attn.norm_k
+    with torch.no_grad():
+        q = norm_q(attn.to_q(hidden).unflatten(2, (2, -1)).transpose(1, 2))
+        k = norm_k(attn.to_k(context).unflatten(2, (2, -1)).transpose(1, 2))
+        weights = torch.softmax(q @ k.transpose(-1, -2) / 2.0, dim=-1)
+        expected = (weights @ content[:, None, :, None]).squeeze(-1).mean(1)
+    stored = capture.store[0]
     check(
-        "masked tokens receive no attention",
-        float(weights[0, :, :, 3:].abs().max()) < 1e-6,
+        "the reduction is the head-mean attention mass on content tokens",
+        tuple(stored.shape) == (2, 1, 3, 4)
+        and torch.allclose(stored.flatten(1), expected, atol=1e-5),
+        f"max diff {(stored.flatten(1) - expected).abs().max().item():.2e}",
     )
+
+    keep = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
+    masked_content = (~keep).float()
+    capture.set_context(masked_content, (6, 8))
+    with torch.no_grad(), capture:
+        attn(hidden, encoder_hidden_states=context, attention_mask=keep)
     check(
-        "masking the empty chunk is the same as removing it",
-        torch.allclose(masked[:1], trimmed, atol=1e-5),
-        f"max diff {float((masked[:1] - trimmed).abs().max()):.2e}",
+        "masked tokens receive no attention mass",
+        float(capture.store[0][0].abs().max()) < 1e-6,
     )
-    check("unmasked rows are untouched", torch.allclose(masked[1:], full, atol=1e-5))
+
+    blocks = [
+        SimpleNamespace(
+            attn1=Attention(8, heads=2, dim_head=4),
+            attn2=Attention(8, 6, heads=2, dim_head=4),
+        )
+        for _ in range(3)
+    ]
+    share_processors(blocks)
+    check(
+        "compiled blocks share one processor per attention type",
+        len({id(b.attn1.processor) for b in blocks}) == 1
+        and len({id(b.attn2.processor) for b in blocks}) == 1,
+    )
 
 
 def test_nan_guards():
-    print("\n--- NaN guards: capture scores, discrepancy gate, stage report ---")
-    from diffusers.models.attention_processor import Attention
-
-    attn = Attention(query_dim=8, cross_attention_dim=6, heads=1, dim_head=64).half()
-    with torch.no_grad():
-        attn.to_q.weight.fill_(5.7)
-        attn.to_k.weight.fill_(5.7)
-    hidden = torch.ones(1, 4, 8, dtype=torch.float16)
-    context = torch.ones(1, 3, 6, dtype=torch.float16)
-    seen: list = []
-    processor = _CapturingProcessor(SimpleNamespace(absorb=seen.append))
-    with torch.no_grad():
-        q, k = attn.to_q(hidden), attn.to_k(context)
-        unscaled = torch.bmm(q, k.transpose(-1, -2))
-        processor(attn, hidden, encoder_hidden_states=context)
-    check(
-        "capture scores stay finite where the unscaled fp16 product overflows",
-        bool(torch.isinf(unscaled).any())
-        and bool(torch.isfinite(seen[0]).all())
-        and torch.allclose(seen[0].sum(-1), torch.ones(1, 4)),
-        f"unscaled max {float(unscaled.float().max()):.0f}",
-    )
-
+    print("\n--- NaN guards: discrepancy gate, stage report ---")
     attn_mask = torch.rand(2, 1, 4, 4)
     diff = torch.full((2, 1, 4, 4), float("nan"))
     blended = blend_masks(
@@ -2070,31 +1776,25 @@ def test_nan_guards():
 def test_chain_window():
     print("\n--- chain: a grad window anywhere in the chain reaches the LoRA ---")
     steps = 8
-    sigmas = torch.linspace(10.0, 0.0, steps + 1)
-    timesteps = torch.linspace(900.0, 20.0, steps)
+    sigmas = torch.linspace(1.0, 0.0, steps + 1)
     embeds = torch.randn(2, 5, 16)
-    pooled = torch.randn(2, 12)
 
     def anchor_at(index):  # noqa: ARG001
-        return embeds, pooled
+        return embeds
 
     def run(window):
-        unet = _DummyUNet()
+        model = _DummyTransformer()
         pipe = SimpleNamespace(
-            unet=unet,
+            transformer=model,
             enable_lora=lambda: None,
             disable_lora=lambda: None,
             set_adapters=lambda *args, **kwargs: None,  # noqa: ARG005
         )
         out = rollout_chain(
             pipe,
-            10.05,
             sigmas,
-            timesteps,
-            torch.randn(2, 4, 8, 8),
+            torch.randn(2, CHANNELS, 8, 8),
             embeds,
-            pooled,
-            torch.zeros(4, 6),
             anchor_at,
             lambda index: 5.0,  # noqa: ARG005
             1.0,
@@ -2105,7 +1805,7 @@ def test_chain_window():
         if not out.requires_grad:
             return 0.0
         out.pow(2).mean().backward()
-        grad = unet.conv.weight.grad
+        grad = model.conv.weight.grad
         return 0.0 if grad is None else float(grad.abs().sum())
 
     middle, start, end = run({3, 4}), run({0, 1}), run({6, 7})
@@ -2117,13 +1817,13 @@ def test_chain_window():
     check("an empty window produces none", run(set()) == 0.0)
 
 
-class _BlendUNet(torch.nn.Module):
+class _BlendTransformer(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
+        self.conv = torch.nn.Conv2d(CHANNELS, CHANNELS, 3, padding=1)
         self.lora = torch.nn.ParameterDict(
             {
-                name: torch.nn.Parameter(torch.full((1, 4, 1, 1), 0.1))
+                name: torch.nn.Parameter(torch.full((1, CHANNELS, 1, 1), 0.1))
                 for name in ALL_SEGMENTS
             }
         )
@@ -2131,25 +1831,35 @@ class _BlendUNet(torch.nn.Module):
         self.calls: list = []
         self.seen: list = []
 
-    def forward(self, sample, t, encoder_hidden_states=None, **kwargs):  # noqa: ARG002
+    def forward(
+        self,
+        hidden_states,
+        timestep,  # noqa: ARG002
+        encoder_hidden_states=None,  # noqa: ARG002
+        attention_mask=None,  # noqa: ARG002
+        padding_mask=None,  # noqa: ARG002
+        return_dict=True,  # noqa: ARG002
+    ):
         self.seen.append(dict(self.active))
-        out = self.conv(sample.float())
+        sample = hidden_states.squeeze(2).float()
+        out = self.conv(sample)
         for name, weight in self.active.items():
-            out = out + weight * self.lora[name] * sample.float()
-        return SimpleNamespace(sample=out)
+            out = out + weight * self.lora[name] * sample
+        return (out.unsqueeze(2),)
 
 
-def _blend_pipe(unet):
+def _blend_pipe(model):
     def set_adapters(names, weights):
-        unet.active = dict(zip(names, weights))
-        unet.calls.append(dict(unet.active))
+        model.active = dict(zip(names, weights))
+        model.calls.append(dict(model.active))
 
     def disable_lora():
-        unet.active = {}
-        unet.calls.append({})
+        model.active = {}
+        model.calls.append({})
 
     return SimpleNamespace(
-        unet=unet,
+        transformer=model,
+        unet=model,
         enable_lora=lambda: None,
         disable_lora=disable_lora,
         set_adapters=set_adapters,
@@ -2159,26 +1869,20 @@ def _blend_pipe(unet):
 def test_chain_blend_weights():
     print("\n--- chain: each adapter's gradient is weighted by its blend weight ---")
     steps = NUM_INFERENCE_STEPS
-    sigmas = torch.linspace(10.0, 0.0, steps + 1)
-    timesteps = torch.linspace(958.0, 1.0, steps)
+    sigmas = sampling_sigmas(steps)
     embeds = torch.randn(1, 5, 16)
-    pooled = torch.randn(1, 12)
 
     def anchor_at(index):  # noqa: ARG001
-        return embeds, pooled
+        return embeds
 
     def run(window, strength=1.0):
         torch.manual_seed(0)
-        unet = _BlendUNet()
+        model = _BlendTransformer()
         out = rollout_chain(
-            _blend_pipe(unet),
-            10.05,
+            _blend_pipe(model),
             sigmas,
-            timesteps,
-            torch.randn(1, 4, 8, 8),
+            torch.randn(1, CHANNELS, 8, 8),
             embeds,
-            pooled,
-            torch.zeros(2, 6),
             anchor_at,
             lambda index: 5.0,  # noqa: ARG005
             strength,
@@ -2187,8 +1891,8 @@ def test_chain_blend_weights():
             0.0,
         )
         out.pow(2).mean().backward()
-        grads = {name: unet.lora[name].grad for name in ALL_SEGMENTS}
-        return grads, unet.calls, unet.seen
+        grads = {name: model.lora[name].grad for name in ALL_SEGMENTS}
+        return grads, model.calls, model.seen
 
     def blend(index):
         if index == steps - 1:
@@ -2248,7 +1952,7 @@ def test_chain_blend_weights():
         f"window {sorted(window)}",
     )
 
-    pipe = _blend_pipe(_BlendUNet())
+    pipe = _blend_pipe(_BlendTransformer())
     switch = AdapterSwitch(pipe)
     switch.apply(["early"], [1.0])
     switch.apply(["early"], [1.0])
@@ -2257,8 +1961,8 @@ def test_chain_blend_weights():
     switch.apply(["early"], [1.0])
     check(
         "a forgotten switch re-applies after an outside change",
-        pipe.unet.calls == [{"early": 1.0}, {}, {"early": 1.0}],
-        str(pipe.unet.calls),
+        pipe.transformer.calls == [{"early": 1.0}, {}, {"early": 1.0}],
+        str(pipe.transformer.calls),
     )
 
     only_early, _, _ = run({0, 1, 2})
@@ -2273,29 +1977,23 @@ def test_chain_blend_weights():
 def test_chain_teacher():
     print("\n--- chain: the per-step teacher reads the student's latent ---")
     steps = NUM_INFERENCE_STEPS
-    sigmas = torch.linspace(10.0, 0.0, steps + 1)
-    timesteps = torch.linspace(958.0, 1.0, steps)
+    sigmas = sampling_sigmas(steps)
     embeds = torch.randn(2, 5, 16)
-    pooled = torch.randn(2, 12)
 
     def anchor_at(index):  # noqa: ARG001
-        return embeds, pooled
+        return embeds
 
     def guidance(index):  # noqa: ARG001
         return 5.0
 
     def run(window, teacher):
         torch.manual_seed(0)
-        unet = _BlendUNet()
+        model = _BlendTransformer()
         out = rollout_chain(
-            _blend_pipe(unet),
-            10.05,
+            _blend_pipe(model),
             sigmas,
-            timesteps,
-            torch.randn(2, 4, 8, 8),
+            torch.randn(2, CHANNELS, 8, 8),
             embeds,
-            pooled,
-            torch.zeros(4, 6),
             anchor_at,
             guidance,
             1.0,
@@ -2304,7 +2002,7 @@ def test_chain_teacher():
             0.0,
             teacher=teacher,
         )
-        return out, unet
+        return out, model
 
     def blend(index):
         if index == steps - 1:
@@ -2314,7 +2012,7 @@ def test_chain_teacher():
     window = set(range(EARLY_SEG - 3, EARLY_SEG + 2))
     plain, _ = run(window, None)
     teacher = Teacher(ALL_SEGMENTS, False, anchor_at, guidance)
-    out, unet = run(window, teacher)
+    out, model = run(window, teacher)
     check(
         "one loss per grad step, one value per sample",
         len(teacher.losses) == len(window)
@@ -2332,23 +2030,23 @@ def test_chain_teacher():
             forward.append({})
     check(
         "each policy step re-applies its own blend after a teacher call",
-        unet.seen[: len(forward)] == forward,
+        model.seen[: len(forward)] == forward,
     )
     check(
         "a LoRA-off teacher disagrees with a LoRA-on student",
         all(float(loss.min()) > 0.0 for loss in teacher.losses),
     )
     torch.stack(teacher.losses).mean().backward()
-    early, late = unet.lora["early"].grad, unet.lora["late"].grad
+    early, late = model.lora["early"].grad, model.lora["late"].grad
     check(
         "the distillation loss reaches the window's adapters and no others",
         early is not None and float(early.abs().sum()) > 0.0 and late is None,
     )
     check(
         "the backward recompute sees the policy blend, never the teacher's",
-        unet.seen[len(forward) :]
+        model.seen[len(forward) :]
         == [blend(index) for index in sorted(window, reverse=True)],
-        str(unet.seen[len(forward) :]),
+        str(model.seen[len(forward) :]),
     )
 
     same = Teacher(ALL_SEGMENTS, True, anchor_at, guidance)
@@ -2428,38 +2126,6 @@ def test_clip_by_exposure():
     )
 
 
-def test_sampling_chunk_mask():
-    print("\n--- sampling: per-row chunk mask for mixed-length batches ---")
-
-    def valid(*chunks):
-        rows = []
-        for count in chunks:
-            rows.append(
-                [1] * (count * CHUNK_LENGTH)
-                + [0] * ((MAX_CHUNKS - count) * CHUNK_LENGTH)
-            )
-        return torch.tensor(rows, dtype=torch.bool)
-
-    check(
-        "a single prompt needs no mask",
-        sampling_chunk_mask(valid(1), valid(1), 1) is None
-        and sampling_chunk_mask(valid(2), valid(1), 2) is None,
-    )
-    mixed = sampling_chunk_mask(valid(1, 2), valid(1), 2)
-    assert mixed is not None
-    check(
-        "a short row in a long batch masks only its own empty chunk",
-        tuple(mixed.shape) == (2, 2 * CHUNK_LENGTH)
-        and bool(mixed[0, :CHUNK_LENGTH].all())
-        and not bool(mixed[0, CHUNK_LENGTH:].any())
-        and bool(mixed[1].all()),
-    )
-    check(
-        "a two-chunk negative keeps both chunks for every row, as unbatched sampling does",
-        sampling_chunk_mask(valid(1, 2), valid(2), 2) is None,
-    )
-
-
 def test_rl_reward():
     print("\n--- RL: floor reward and sampling helpers ---")
     floor, temperature = 5.0, 0.25
@@ -2521,37 +2187,6 @@ def test_rl_reward():
     check(
         "a square image is a single view",
         square_views(torch.randn(2, 3, 300, 300)).shape[1] == 1,
-    )
-
-
-def test_rms_split():
-    print("\n--- embedding jitter across two encoder blocks ---")
-    reference = torch.cat(
-        [torch.full((1, 154, 768), 0.1), torch.full((1, 154, 1280), 10.0)], dim=-1
-    )
-
-    torch.manual_seed(0)
-    split_noise = rms_scaled_noise(reference, 1.0, split=HIDDEN_SPLIT)
-    head = split_noise[..., :HIDDEN_SPLIT].float().std().item()
-    tail = split_noise[..., HIDDEN_SPLIT:].float().std().item()
-
-    check(
-        "each encoder block is jittered by its own RMS",
-        abs(head / 0.1 - 1.0) < 0.05 and abs(tail / 10.0 - 1.0) < 0.05,
-        f"head={head:.4f} (want 0.1) tail={tail:.3f} (want 10.0)",
-    )
-
-    global_noise = rms_scaled_noise(reference, 1.0)
-    global_head = global_noise[..., :HIDDEN_SPLIT].float().std().item()
-    check(
-        "a single global RMS would swamp the smaller block",
-        global_head > 10.0 * head,
-        f"{global_head:.3f} vs {head:.4f}",
-    )
-    check(
-        "split=None keeps the original single-RMS behaviour",
-        abs(global_head / (10.0 * (1280 / 2048) ** 0.5) - 1.0) < 0.1,
-        f"{global_head:.3f}",
     )
 
 
@@ -2622,28 +2257,390 @@ def test_alpha_skip():
         check(f"plain {mode} is kept", tensor is not None)
 
 
+def test_anima_encoding():
+    print("\n--- Anima prompt encoding ---")
+    text = _text_stack()
+    prompts = ["a girl with long pink hair, in snow.", "a quiet room"]
+    embeddings, content, valid = encode_prompt(prompts, text, "cpu")
+
+    check(
+        "embeddings, content and valid all span the 512-token conditioning",
+        tuple(embeddings.shape) == (2, MAX_TOKENS, 12)
+        and tuple(content.shape) == (2, MAX_TOKENS)
+        and tuple(valid.shape) == (2, MAX_TOKENS),
+        str(tuple(embeddings.shape)),
+    )
+    pieces = text.t5_tokenizer(prompts[0], add_special_tokens=False)["input_ids"]
+    length = len(pieces) + 1
+    check(
+        "valid marks the T5 tokens through EOS and nothing after",
+        bool(valid[0, :length].all()) and not bool(valid[0, length:].any()),
+        f"{int(valid[0].sum())} valid of {length}",
+    )
+    words = [text.t5_tokenizer.convert_ids_to_tokens(i) for i in pieces]
+    expected = [
+        float(w.strip("\u2581") not in ("a", "with", "in", ",", ".", "")) for w in words
+    ]
+    check(
+        "stopwords, punctuation and EOS are excluded and content words kept",
+        content[0, : len(pieces)].tolist() == expected and content[0, len(pieces)] == 0,
+        str([w.strip("▁") for w, c in zip(words, content[0].tolist()) if c]),
+    )
+    check(
+        "padding carries no content and no embedding",
+        content[0, length:].sum() == 0 and embeddings[0, length:].abs().sum() == 0,
+    )
+    source = text.conditioner.seen["source_hidden_states"]
+    qwen_mask = text.conditioner.seen["source_attention_mask"]
+    check(
+        "the conditioner sees Qwen states with padding zeroed",
+        bool((source[1, qwen_mask[1] == 0] == 0).all())
+        and bool((source[1, qwen_mask[1] == 1] != 0).any()),
+    )
+    check(
+        "active_tokens is the longest prompt's valid length",
+        active_tokens(valid) == length and active_tokens(valid[1:]) < length,
+        str(active_tokens(valid)),
+    )
+
+    empty, empty_content, empty_valid = encode_prompt("", text, "cpu")
+    seen = text.encoder.seen
+    check(
+        "an empty prompt reaches Qwen as one zero id with a zero mask",
+        seen["input_ids"].tolist() == [[0]]
+        and seen["attention_mask"].tolist() == [[0]],
+        str(seen["input_ids"].tolist()),
+    )
+    check(
+        "the empty prompt is EOS alone: one valid token, no content",
+        int(empty_valid.sum()) == 1 and empty_content.sum() == 0,
+    )
+
+    try:
+        # pyrefly: ignore [missing-module-attribute]
+        from transformers import T5TokenizerFast
+
+        real = T5TokenizerFast.from_pretrained(
+            MODEL_ID, subfolder="t5_tokenizer", local_files_only=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"SKIP  real T5 tokenizer not in the local cache ({type(exc).__name__})")
+        return
+    ids = real("a girl, holding an umbrella.").input_ids
+    texts = [_token_text(real, i) for i in ids]
+    check(
+        "the real T5 word marker is stripped before the stopword check",
+        "girl" in texts and "umbrella" in texts,
+        str(texts),
+    )
+    cache: dict = {}
+    from .encoding import _is_content
+
+    flags = {t: _is_content(real, i, cache) for t, i in zip(texts, ids)}
+    check(
+        "a lone word marker, EOS and stopwords are not content on the real tokenizer",
+        flags.get("girl")
+        and not flags.get("")
+        and not flags.get("an")
+        and not _is_content(real, real.eos_token_id, cache),
+        str(flags),
+    )
+
+
+def test_rms_valid():
+    print("\n--- embedding jitter over valid tokens only ---")
+    torch.manual_seed(0)
+    reference = torch.zeros(2, MAX_TOKENS, 32)
+    reference[:, :40] = 3.0 * torch.randn(2, 40, 32)
+    valid = torch.zeros(2, MAX_TOKENS, dtype=torch.bool)
+    valid[:, :40] = True
+    rms = reference[0, :40].pow(2).mean().sqrt().item()
+
+    noise = rms_scaled_noise(reference, 0.5, valid=valid)
+    check("padding tokens get no jitter", noise[:, 40:].abs().sum() == 0)
+    std = noise[:, :40].std().item()
+    check(
+        "valid tokens are jittered by sigma times their own RMS",
+        abs(std / (0.5 * rms) - 1.0) < 0.05,
+        f"std {std:.3f}, want {0.5 * rms:.3f}",
+    )
+    plain = rms_scaled_noise(reference, 0.5)
+    global_rms = reference[0].pow(2).mean().sqrt().item()
+    check(
+        "valid=None keeps the single global RMS over every position",
+        abs(plain.std().item() / (0.5 * global_rms) - 1.0) < 0.05
+        and plain[:, 40:].abs().sum() > 0,
+    )
+
+
+def test_flow_schedule():
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    print("\n--- flow-matching schedule ---")
+    sigmas = sampling_sigmas(NUM_INFERENCE_STEPS)
+    check(
+        "the grid runs from sigma 1 to 0 in 30 decreasing steps",
+        sigmas.shape == (NUM_INFERENCE_STEPS + 1,)
+        and sigmas[0] == 1.0
+        and sigmas[-1] == 0.0
+        and bool((sigmas[1:] < sigmas[:-1]).all()),
+        f"{sigmas[:3].tolist()} ... {sigmas[-3:].tolist()}",
+    )
+    official: Any = FlowMatchEulerDiscreteScheduler(
+        num_train_timesteps=1000, shift=FLOW_SHIFT
+    )
+    official.set_timesteps(
+        sigmas=np.linspace(1.0, 1.0 / NUM_INFERENCE_STEPS, NUM_INFERENCE_STEPS).tolist()
+    )
+    check(
+        "the grid equals the shipped FlowMatchEulerDiscreteScheduler's",
+        torch.allclose(official.sigmas.float(), sigmas, atol=1e-6),
+        f"max gap {(official.sigmas.float() - sigmas).abs().max().item():.1e}",
+    )
+    check(
+        "the scheduler's timesteps are sigma x 1000, so the transformer reads sigma",
+        torch.allclose(official.timesteps.float() / 1000.0, sigmas[:-1], atol=1e-5),
+    )
+    check(
+        "shift maps u to shift u / (1 + (shift - 1) u)",
+        abs(shift_sigma(0.5) - 0.75) < 1e-9
+        and torch.allclose(sigma_for_t(torch.tensor([500.0])), torch.tensor([0.75])),
+    )
+
+    torch.manual_seed(1)
+    x0 = torch.randn(3, CHANNELS, 8, 8)
+    noise = torch.randn(3, CHANNELS, 8, 8)
+    sigma = torch.tensor([0.9, 0.5, 0.1])
+    x_t = add_noise(x0, noise, sigma)
+    velocity = flow_target(x0, noise)
+    recovered = predict_x0(x_t, velocity, sigma)
+    check(
+        "predict_x0 inverts add_noise along the true velocity",
+        (recovered - x0).abs().max() < 1e-5 < (x_t - x0).abs().max(),
+    )
+    check(
+        "sigma 1 is pure noise and sigma 0 the latent",
+        torch.equal(add_noise(x0, noise, torch.ones(3)), noise)
+        and torch.equal(add_noise(x0, noise, torch.zeros(3)), x0),
+    )
+    landed = x_t + velocity * (0.0 - sigma.view(-1, 1, 1, 1))
+    check(
+        "one Euler step along the true velocity lands on the latent",
+        (landed - x0).abs().max() < 1e-5,
+    )
+
+    mask = torch.rand(400, 1, 8, 8)
+    scale = compute_spatial_noise_scale(mask, torch.full((400,), 0.9))
+    big = torch.randn(400, CHANNELS, 8, 8)
+    noisy = add_noise(torch.zeros_like(big), big, torch.full((400,), 0.6), scale)
+    target = flow_target(torch.zeros_like(big), big, scale)
+    check(
+        "the spatial noise scale keeps the noise variance and enters the target",
+        abs(noisy.var().item() / 0.36 - 1.0) < 0.03
+        and torch.allclose(target, big * scale),
+        f"{noisy.var().item():.4f} vs 0.36",
+    )
+
+    misses = []
+    for index, name in enumerate(ALL_SEGMENTS):
+        low, high = SEGMENT_TIMESTEP_RANGES[name]
+        for step in range(NUM_INFERENCE_STEPS):
+            if step_adapter_weights(step, NUM_INFERENCE_STEPS, 1.0)[index] <= 0.0:
+                continue
+            u = 1.0 - step / NUM_INFERENCE_STEPS
+            if not low / 1000.0 - 0.01 <= u <= high / 1000.0 + 0.01:
+                misses.append((name, step, round(u, 3)))
+    check(
+        "each segment's training range covers every step its adapter runs on",
+        not misses,
+        str(misses),
+    )
+
+
+class _ConstantTransformer(torch.nn.Module):
+    def __init__(self, uncond: float, cond: float):
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(1))
+        self.values = (uncond, cond)
+        self.calls: list = []
+
+    def forward(
+        self,
+        hidden_states,
+        timestep,
+        encoder_hidden_states=None,
+        attention_mask=None,  # noqa: ARG002
+        padding_mask=None,  # noqa: ARG002
+        return_dict=True,  # noqa: ARG002
+    ):
+        self.calls.append(
+            dict(timestep=timestep.float().clone(), text=encoder_hidden_states)
+        )
+        half = hidden_states.shape[0] // 2
+        out = torch.ones_like(hidden_states, dtype=torch.float32)
+        out[:half] *= self.values[0]
+        out[half:] *= self.values[1]
+        return (out,)
+
+
+def _sampling_pipe(transformer):
+    states: list = []
+
+    def set_adapters(names, weights):
+        states.append(dict(zip(names, weights)))
+
+    def disable_lora():
+        states.append({})
+
+    pipe = SimpleNamespace(
+        transformer=transformer,
+        vae=None,
+        device=torch.device("cpu"),
+        enable_lora=lambda: None,
+        disable_lora=disable_lora,
+        set_adapters=set_adapters,
+    )
+    return pipe, states
+
+
+def test_anchor_generate():
+    print("\n--- sampler: the flow-Euler loop ---")
+    steps = NUM_INFERENCE_STEPS
+    positive = torch.full((1, MAX_TOKENS, 4), 2.0)
+    negative = torch.full((1, MAX_TOKENS, 4), -1.0)
+    model = _ConstantTransformer(0.5, 1.5)
+    pipe, states = _sampling_pipe(model)
+    seeds = [3, 4]
+    final = anchor_latents(
+        pipe,
+        positive,
+        negative,
+        seeds,
+        guidance=4.0,
+        width=64,
+        height=48,
+        alpha=0.0,
+        sigma=0.0,
+    )
+    start = prior_latents(
+        (2, CHANNELS, 6, 8), [torch.Generator().manual_seed(s) for s in seeds], "cpu"
+    )
+    velocity = 0.5 + 4.0 * (1.5 - 0.5)
+    check(
+        "CFG combines the halves and Euler integrates from sigma 1 to 0",
+        torch.allclose(final, start - velocity, atol=1e-5),
+        f"max err {(final - (start - velocity)).abs().max().item():.2e}",
+    )
+    check(
+        "the unconditional half carries the negative and the other the prompt",
+        torch.equal(model.calls[0]["text"][:2], negative.expand(2, -1, -1))
+        and torch.equal(model.calls[0]["text"][2:], positive.expand(2, -1, -1)),
+    )
+    sigmas = sampling_sigmas(steps)
+    check(
+        "the transformer is told each step's sigma",
+        all(
+            torch.allclose(call["timestep"], sigmas[i].expand(4), atol=4e-3)
+            for i, call in enumerate(model.calls)
+        )
+        and len(model.calls) == steps,
+    )
+    applied = [s for s in states[:-1]]
+    expected = []
+    for index in range(steps):
+        weights = step_adapter_weights(index, steps, 0.8)
+        blend = dict(zip(*active_adapters(ALL_SEGMENTS, weights)))
+        if not expected or expected[-1] != blend:
+            expected.append(blend)
+    check(
+        "each step runs only its non-zero adapters, switched once per change",
+        applied == expected and expected[-1] == {} and len(applied[0]) == 1,
+        f"{len(applied)} switches",
+    )
+    check("LoRA is turned off when the call returns", states[-1] == {})
+
+    lied = _ConstantTransformer(0.5, 1.5)
+    anchor_latents(
+        _sampling_pipe(lied)[0],
+        positive,
+        negative,
+        seeds,
+        width=64,
+        height=48,
+        offset=0.1,
+    )
+    check(
+        "a timestep lie changes what the transformer is told, not the grid",
+        not torch.allclose(lied.calls[5]["timestep"], model.calls[5]["timestep"]),
+    )
+
+
+def test_cache_token_trim():
+    print("\n--- cache: padding tokens are not stored ---")
+
+    def encoded(length: int):
+        valid = torch.zeros(1, MAX_TOKENS, dtype=torch.bool)
+        valid[:, :length] = True
+        content = (torch.rand(1, MAX_TOKENS) > 0.5).float() * valid.float()
+        emb = torch.randn(1, MAX_TOKENS, 16) * valid.unsqueeze(-1).float()
+        return emb.bfloat16(), content, valid
+
+    short = compact_text(*encoded(20))
+    long = compact_text(*encoded(90))
+    check(
+        "a caption is stored at its own token length",
+        all(short[k].shape[1] == 20 for k in short)
+        and all(long[k].shape[1] == 90 for k in long),
+        str({k: tuple(v.shape) for k, v in short.items()}),
+    )
+    check(
+        "stored text owns only its own bytes, in bf16",
+        short["text_emb"].untyped_storage().nbytes() == 20 * 16 * 2
+        and short["text_emb"].dtype == torch.bfloat16,
+        str(short["text_emb"].untyped_storage().nbytes()),
+    )
+    empty = compact_text(
+        torch.zeros(1, MAX_TOKENS, 16),
+        torch.zeros(1, MAX_TOKENS),
+        torch.zeros(1, MAX_TOKENS, dtype=torch.bool),
+    )
+    check("a row with no valid token keeps one", empty["text_emb"].shape[1] == 1)
+
+    text_emb, content, valid = stack_text([short, long], "cpu")
+    check(
+        "a batch stacks to the conditioner's full 512 tokens",
+        text_emb.shape == (2, MAX_TOKENS, 16)
+        and content.shape == (2, MAX_TOKENS)
+        and valid.shape == (2, MAX_TOKENS),
+    )
+    check(
+        "the padding is invalid, non-content and zero, as the conditioner leaves it",
+        not bool(valid[0, 20:].any())
+        and not bool(content[0, 20:].any())
+        and not bool(text_emb[0, 20:].any()),
+    )
+
+
 def main() -> int:
     torch.manual_seed(0)
     random.seed(0)
-    scheduler = make_scheduler()
 
-    test_lowfreq_noise(scheduler)
-    test_noise_prior_match()
-    test_dual_encoder_encoding()
+    test_flow_schedule()
+    test_anima_encoding()
     test_capture_mask()
     test_nan_guards()
-    test_rms_split()
+    test_rms_valid()
     test_size_conditioning()
     test_alpha_skip()
-    test_min_snr(scheduler)
-    test_loss_weighting(scheduler)
+    test_min_snr()
+    test_loss_weighting()
     test_bucket_sampler()
     test_conditioning_augmentation()
     test_caption_subsetting()
     test_shuffle_buffer_size()
     test_mask_normalization()
-    test_predict_x0(scheduler)
     test_sampler_parity()
+    test_anchor_generate()
     test_cond_noise()
     test_particle_guidance()
     test_eval_metrics()
@@ -2654,15 +2651,15 @@ def main() -> int:
     test_lora_resume()
     test_latent_cache_persistence()
     test_curation()
-    test_cache_chunk_trim()
+    test_cache_token_trim()
     test_straight_through_clamp()
+    test_checkpointed_decode()
     test_normalize_grad()
     test_chain_lora_keys()
     test_chain_window()
     test_chain_blend_weights()
     test_chain_teacher()
     test_grad_window_coverage()
-    test_sampling_chunk_mask()
     test_clip_by_exposure()
     test_rl_reward()
 

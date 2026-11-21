@@ -1,5 +1,4 @@
 import argparse
-import functools
 import json
 import os
 import random
@@ -7,7 +6,6 @@ import random
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from diffusers import EulerDiscreteScheduler
 from tqdm import tqdm
 
 from .chain import (
@@ -19,23 +17,29 @@ from .chain import (
 )
 from .config import default_output_dir
 from .dataset import DATASET_ID
-from .encoding import encode_for_sampling_masked, subset_caption
-from .inference import ADAPTER_BASE_PATH, load_pipe
+from .encoding import encode_prompt, subset_caption
+from .inference import ADAPTER_BASE_PATH, adapter_state, load_pipe
+from .io import LORA_PREFIX
 from .model import (
     DEVICE,
+    LATENT_CHANNELS,
     LORA_RANK,
     NUM_INFERENCE_STEPS,
+    decode_latents,
     get_lora_config,
     load_pipeline,
 )
 from .sampler import (
     ALL_SEGMENTS,
+    DEFAULT_GUIDANCE,
     NEGATIVE_PROMPT,
+    VAE_SCALE,
     adapter_weights,
     anchor_plan,
-    lied_timestep,
     prior_latents,
+    timestep_plan,
 )
+from .scheduler import sampling_sigmas
 from .scorer import ImageScorer
 
 REFERENCE_ADAPTERS = [f"{segment}_ref" for segment in ALL_SEGMENTS]
@@ -46,35 +50,32 @@ LAION_QUALITY_FLOOR = 5.0
 
 PRESETS = [
     dict(
-        guidance=6.0,
+        guidance=DEFAULT_GUIDANCE,
         alpha=0.0,
         sigma=0.0,
         cutover=0.8,
         sigma_cutover=0.8,
         strength=1.0,
-        latent_lf=1.0,
         offset=0.0,
         gamma=1.0,
     ),
     dict(
-        guidance=7.0,
+        guidance=DEFAULT_GUIDANCE,
         alpha=0.4,
         sigma=0.2,
         cutover=0.8,
         sigma_cutover=0.8,
         strength=0.8,
-        latent_lf=1.0,
         offset=0.0,
         gamma=1.0,
     ),
     dict(
-        guidance=5.0,
+        guidance=3.5,
         alpha=0.2,
         sigma=0.2,
         cutover=0.4,
         sigma_cutover=0.8,
         strength=1.0,
-        latent_lf=1.0,
         offset=0.0,
         gamma=1.0,
     ),
@@ -144,13 +145,12 @@ STYLES = [
 
 def random_settings(rng: random.Random) -> dict:
     return dict(
-        guidance=rng.uniform(4.0, 8.0),
+        guidance=rng.uniform(3.0, 6.0),
         alpha=rng.choice([0.0, 0.2, 0.4]),
         sigma=rng.uniform(0.0, 0.3),
         cutover=rng.uniform(0.4, 0.85),
         sigma_cutover=rng.uniform(0.7, 0.9),
         strength=rng.uniform(0.6, 1.2),
-        latent_lf=rng.uniform(0.6, 1.3),
         offset=0.0 if rng.random() < 0.7 else rng.uniform(-0.1, 0.1),
         gamma=1.0 if rng.random() < 0.7 else rng.uniform(0.7, 1.5),
     )
@@ -235,12 +235,6 @@ def clip_by_exposure(groups: dict, exposure: dict, clip: float) -> tuple[dict, d
     return before, after
 
 
-def decode_pixels(vae, latents: torch.Tensor) -> torch.Tensor:
-    decoded = vae.decode(latents.to(dtype=vae.dtype) / vae.config.scaling_factor)
-    decoded = decoded.sample.float()
-    return decoded + (decoded.clamp(-1.0, 1.0) - decoded).detach()
-
-
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter_path", type=str, default=ADAPTER_BASE_PATH)
@@ -277,7 +271,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--tether_negative", type=int, default=1)
     parser.add_argument("--distill_weight", type=float, default=0.0)
     parser.add_argument("--calibration_steps", type=int, default=8)
-    parser.add_argument("--unet_checkpoint", type=int, default=1)
+    parser.add_argument("--transformer_checkpoint", type=int, default=1)
     parser.add_argument("--save_every", type=int, default=50)
     parser.add_argument("--save_steps", type=str, default="")
     return parser.parse_args()
@@ -293,9 +287,8 @@ class QualityRL:
 
         if args.fresh:
             pipe = load_pipeline()
-            pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)
             for segment in ALL_SEGMENTS:
-                pipe.unet.add_adapter(
+                pipe.transformer.add_adapter(
                     get_lora_config(args.lora_rank, args.lora_rank),
                     adapter_name=segment,
                 )
@@ -309,21 +302,21 @@ class QualityRL:
             self.reference_adapters = REFERENCE_ADAPTERS
             if args.tether_weight > 0.0 or args.distill_weight > 0.0:
                 for segment, name in zip(ALL_SEGMENTS, REFERENCE_ADAPTERS):
-                    pipe.load_lora_weights(
-                        args.adapter_path,
-                        weight_name=f"{segment}.safetensors",
+                    pipe.transformer.load_lora_adapter(
+                        adapter_state(args.adapter_path, segment),
                         adapter_name=name,
+                        prefix=LORA_PREFIX.rstrip("."),
                     )
-        pipe.set_progress_bar_config(disable=True)
-        pipe.unet.requires_grad_(False)
+        pipe.transformer.requires_grad_(False)
         pipe.vae.requires_grad_(False)
-        self.params = lora_parameters(pipe.unet)
+        pipe.disable_lora()
+        self.params = lora_parameters(pipe.transformer)
         print(f"Trainable LoRA tensors: {len(self.params)}")
 
         def segment_params(segment: str, kinds=("lora_A", "lora_B")):
             return [
                 param
-                for name, param in pipe.unet.named_parameters()
+                for name, param in pipe.transformer.named_parameters()
                 if any(f".{kind}.{segment}.weight" in name for kind in kinds)
             ]
 
@@ -333,19 +326,15 @@ class QualityRL:
         }
         self.log_path = ""
 
-        if args.unet_checkpoint:
-            pipe.unet.enable_gradient_checkpointing()
-            pipe.vae.enable_gradient_checkpointing()
+        if args.transformer_checkpoint:
+            pipe.transformer.enable_gradient_checkpointing()
 
-        scheduler = pipe.scheduler
-        scheduler.set_timesteps(args.num_inference_steps, device=DEVICE)
-        self.sigmas = scheduler.sigmas.to(device=DEVICE, dtype=torch.float32)
-        self.init_sigma = float(scheduler.init_noise_sigma)
-        self.timesteps = scheduler.timesteps.to(DEVICE)
+        self.sigmas = sampling_sigmas(args.num_inference_steps, DEVICE)
+        self.steps = args.num_inference_steps
 
         self.pipe = pipe
-        self.encoders = [pipe.text_encoder, pipe.text_encoder_2]
-        self.tokenizers = [pipe.tokenizer, pipe.tokenizer_2]
+        self.negative = encode_prompt(NEGATIVE_PROMPT, pipe.text, DEVICE)[0]
+        self.empty = encode_prompt("", pipe.text, DEVICE)[0]
         self.scorer = ImageScorer(args.scorer, views=args.scorer_views).to(DEVICE)
 
     def prompts(self, count: int) -> tuple[list[str], list[str]]:
@@ -362,22 +351,16 @@ class QualityRL:
     def rollout(self, prompts: list[str], settings: dict, grad: bool):
         args = self.args
         batch = len(prompts)
-        steps = self.timesteps.shape[0]
+        steps = self.steps
         width, height = scaled_bucket(self.rng.choice(BUCKETS), args.scale)
 
-        positive, pooled, negative, negative_pooled, chunk_mask = (
-            encode_for_sampling_masked(
-                prompts, NEGATIVE_PROMPT, self.encoders, self.tokenizers, DEVICE
-            )
-        )
+        positive, _, valid = encode_prompt(prompts, self.pipe.text, DEVICE)
         jitter_seed = self.rng.randrange(1 << 30)
 
-        def plan(neg, neg_pooled):
+        def plan(neg):
             return anchor_plan(
                 positive,
-                pooled,
                 neg.expand(batch, -1, -1),
-                neg_pooled.expand(batch, -1),
                 steps,
                 settings["guidance"],
                 settings["alpha"],
@@ -385,40 +368,27 @@ class QualityRL:
                 settings["cutover"],
                 settings["sigma_cutover"],
                 torch.Generator(device=DEVICE).manual_seed(jitter_seed),
+                valid,
             )
 
-        policy_plan = plan(
-            torch.zeros_like(negative), torch.zeros_like(negative_pooled)
-        )
-        negative_plan = plan(negative, negative_pooled)
+        policy_plan = plan(self.empty)
+        negative_plan = plan(self.negative)
         reference_adapters = self.reference_adapters or ALL_SEGMENTS
         reference_lora = self.reference_adapters is not None
-        time_ids = torch.tensor(
-            [[height, width, 0, 0, height, width]] * (2 * batch),
-            device=DEVICE,
-            dtype=torch.float16,
-        )
-
-        scale = self.pipe.vae_scale_factor
         generators = [
             torch.Generator(device=DEVICE).manual_seed(self.rng.randrange(1 << 30))
             for _ in range(batch)
         ]
         latents = prior_latents(
-            (batch, 4, height // scale, width // scale),
+            (batch, LATENT_CHANNELS, height // VAE_SCALE, width // VAE_SCALE),
             generators,
             DEVICE,
-            torch.float32,
-            init_sigma=self.init_sigma,
-            lf=settings["latent_lf"],
         )
 
         offset, gamma = settings["offset"], settings["gamma"]
         timestep_at = None
         if offset != 0.0 or gamma != 1.0:
-            timestep_at = functools.partial(
-                lied_timestep, self.timesteps, offset=offset, gamma=gamma
-            )
+            timestep_at = timestep_plan(self.sigmas[:steps], offset, gamma)
 
         grad_steps = (
             sample_grad_window(self.rng, steps - 1, args.grad_window) if grad else set()
@@ -428,13 +398,9 @@ class QualityRL:
             anchor_at, raw_guidance = anchor
             return rollout_chain(
                 self.pipe,
-                self.init_sigma,
                 self.sigmas,
-                self.timesteps,
                 latents,
                 positive,
-                pooled,
-                time_ids,
                 anchor_at,
                 raw_guidance,
                 settings["strength"],
@@ -443,7 +409,6 @@ class QualityRL:
                 args.grad_target_rms,
                 adapters,
                 timestep_at,
-                chunk_mask,
                 teacher,
             )
 
@@ -471,7 +436,9 @@ class QualityRL:
         return generated, reference, distill, (width, height), grad_steps
 
     def score(self, latents, prompts):
-        embeds = self.scorer.image_embeds(decode_pixels(self.pipe.vae, latents))
+        embeds = self.scorer.image_embeds(
+            decode_latents(self.pipe.vae, latents, checkpoint=torch.is_grad_enabled())
+        )
         text = self.scorer.text_embeds(prompts, DEVICE)
         return embeds, self.scorer.quality(embeds), self.scorer.adherence(embeds, text)
 
@@ -539,7 +506,7 @@ class QualityRL:
         quality_floor, adherence_floor = self.calibrate()
         optimizer = torch.optim.AdamW(self.params, lr=args.lr)
         save_steps = parse_steps(args.save_steps)
-        steps = self.timesteps.shape[0]
+        steps = self.steps
 
         for step in (pbar := tqdm(range(args.steps), desc="rl")):
             optimizer.zero_grad(set_to_none=True)
@@ -561,7 +528,7 @@ class QualityRL:
             if reference is not None:
                 with torch.no_grad():
                     reference_embeds = self.scorer.image_embeds(
-                        decode_pixels(self.pipe.vae, reference)
+                        decode_latents(self.pipe.vae, reference)
                     )
                 identity = self.scorer.identity(embeds, reference_embeds)
                 penalty = penalty + args.tether_weight * floor_penalty(
@@ -639,7 +606,7 @@ class QualityRL:
 
     def save(self, path: str):
         for segment in ALL_SEGMENTS:
-            count = save_chain_lora(self.pipe.unet, path, segment)
+            count = save_chain_lora(self.pipe.transformer, path, segment)
             print(f"Saved {segment}: {count} tensors -> {path}")
 
 

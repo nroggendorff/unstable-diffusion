@@ -12,12 +12,13 @@ from peft import get_peft_model
 
 from .config import get_config
 from .model import (
+    compile_blocks,
     load_model,
-    load_unet,
+    load_transformer,
     get_lora_config,
+    predict_velocity,
     DEVICE,
     MODEL_ID,
-    NUM_INFERENCE_STEPS,
     SEGMENT_TIMESTEP_RANGES,
     SINGLE_ADAPTER,
     SINGLE_ADAPTER_RANGE,
@@ -29,17 +30,14 @@ from .encoder import (
     SubjectMaskBuilder,
     CrossAttentionCapture,
 )
-from .encoding import (
-    CHUNK_TOKENS,
-    HIDDEN_SPLIT,
-    MAX_CHUNKS,
-    encode_prompt,
-    rms_scaled_noise,
-)
+from .encoding import MAX_TOKENS, encode_prompt, rms_scaled_noise
 from .scheduler import (
-    SpatiallyVaryingDDPMScheduler,
+    T_SCALE,
+    add_noise,
     compute_spatial_noise_scale,
-    lowfreq_noise,
+    predict_x0,
+    sample_t,
+    sigma_for_t,
 )
 from .loss import compute_diffusion_loss
 from .cache import (
@@ -48,9 +46,7 @@ from .cache import (
     blend_masks,
     cache_key,
     load_cache,
-    pack_text,
     save_cache,
-    stack_added_cond,
     stack_text,
     BucketSampler,
 )
@@ -84,8 +80,7 @@ def cache_path(cfg: argparse.Namespace, seed: int) -> str:
         model=MODEL_ID,
         vae=VAE_ID,
         buckets=BUCKETS,
-        chunk_tokens=CHUNK_TOKENS,
-        max_chunks=MAX_CHUNKS,
+        max_tokens=MAX_TOKENS,
         seed=seed,
         cache_size=cfg.cache_size,
         shuffle_buffer=cfg.shuffle_buffer,
@@ -116,21 +111,15 @@ def check_resume(cfg: argparse.Namespace, segments: list[str]):
         )
 
 
-def _make_inputs_require_grad(module, input, output):  # noqa: ARG001
-    output.requires_grad_(True)
-
-
 def apply_conditioning_augmentation(
     text_emb: torch.Tensor,
-    pooled: torch.Tensor,
     token_content: torch.Tensor,
     empty_emb: torch.Tensor,
-    empty_pooled: torch.Tensor,
     cfg: argparse.Namespace,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     batch = text_emb.shape[0]
     if cfg.cond_dropout_prob <= 0.0 and cfg.cond_partial_prob <= 0.0:
-        return text_emb, pooled, token_content
+        return text_emb, token_content
 
     roll = torch.rand(batch, device=text_emb.device)
     drop = roll < cfg.cond_dropout_prob
@@ -139,7 +128,7 @@ def apply_conditioning_augmentation(
     )
 
     if not bool((drop | partial).any()):
-        return text_emb, pooled, token_content
+        return text_emb, token_content
 
     scale = torch.ones(batch, device=text_emb.device)
     scale = torch.where(drop, torch.zeros_like(scale), scale)
@@ -152,14 +141,7 @@ def apply_conditioning_augmentation(
     empty = empty_emb.expand(batch, -1, -1).to(text_emb.dtype)
     blended = torch.lerp(empty.float(), text_emb.float(), scale.view(-1, 1, 1))
 
-    empty_p = empty_pooled.expand(batch, -1).to(pooled.dtype)
-    blended_pooled = torch.lerp(empty_p.float(), pooled.float(), scale.view(-1, 1))
-
-    return (
-        blended.to(text_emb.dtype),
-        blended_pooled.to(pooled.dtype),
-        token_content * scale.view(-1, 1),
-    )
+    return blended.to(text_emb.dtype), token_content * scale.view(-1, 1)
 
 
 def finite_stages(**tensors: torch.Tensor) -> dict:
@@ -173,39 +155,41 @@ def first_nonfinite(finite: dict) -> str:
     return "the LoRA forward"
 
 
+def grads_finite(params) -> bool:
+    return all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in params)
+
+
 def train_segment(
     segment_name,
-    scheduler,
     mask_builder,
     sampler,
     empty_emb,
-    empty_pooled,
+    empty_valid,
     cfg: argparse.Namespace,
 ):
     print(f"\nTraining segment: {segment_name}")
     t_low, t_high = TIMESTEP_RANGES[segment_name]
 
+    transformer = load_transformer()
+    transformer.enable_gradient_checkpointing()
     # pyrefly: ignore [bad-argument-type]
-    unet = get_peft_model(load_unet(), get_lora_config(cfg.lora_rank, cfg.lora_alpha))
+    model = get_peft_model(transformer, get_lora_config(cfg.lora_rank, cfg.lora_alpha))
     if cfg.resume_dir:
-        loaded = load_lora(unet, cfg.resume_dir, segment_name)
+        loaded = load_lora(model, cfg.resume_dir, segment_name)
         print(
             f"Resumed {segment_name} from {cfg.resume_dir} at step {cfg.resume_step} "
             f"({loaded} tensors; optimizer state starts fresh)"
         )
-    unet.to(DEVICE)
+    model.to(DEVICE)
     torch.cuda.empty_cache()
+    if cfg.compile:
+        print(f"Compiling {compile_blocks(model)} transformer blocks")
+    model.train()
 
-    unet.base_model.model.conv_in.register_forward_hook(_make_inputs_require_grad)
-    # pyrefly: ignore [not-callable]
-    unet.enable_gradient_checkpointing()
-    unet.train()
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = bnb.optim.AdamW8bit(trainable, lr=cfg.lr)
 
-    trainable = [p for p in unet.parameters() if p.requires_grad]
-    optimizer = bnb.optim.AdamW8bit(unet.parameters(), lr=cfg.lr)
-    scaler = torch.amp.GradScaler("cuda")
-
-    capture = CrossAttentionCapture(unet, gain=cfg.mask_gain)
+    capture = CrossAttentionCapture(model, gain=cfg.mask_gain)
 
     steps = range(cfg.resume_step, cfg.train_steps)
     for step in (pbar := tqdm(steps, initial=cfg.resume_step, total=cfg.train_steps)):
@@ -219,51 +203,36 @@ def train_segment(
 
             latents = torch.cat([x["latents"] for x in items]).float().to(DEVICE)
             text_emb, token_content, token_valid = stack_text(items, DEVICE)
-            pooled, time_ids = stack_added_cond(items, DEVICE)
 
             batch = latents.shape[0]
             spatial_size = (latents.shape[2], latents.shape[3])
 
-            text_emb, pooled, token_content = apply_conditioning_augmentation(
-                text_emb, pooled, token_content, empty_emb, empty_pooled, cfg
-            )
-            text_emb, encoder_mask, token_content = pack_text(
-                text_emb, token_valid, token_content
+            text_emb, token_content = apply_conditioning_augmentation(
+                text_emb, token_content, empty_emb, cfg
             )
 
             if cfg.embed_jitter_max > 0.0:
                 jitter = random.uniform(0.0, cfg.embed_jitter_max)
                 text_emb = text_emb + rms_scaled_noise(
-                    text_emb, jitter, split=HIDDEN_SPLIT
+                    text_emb, jitter, valid=token_valid | empty_valid
                 )
-                pooled = pooled + rms_scaled_noise(pooled, jitter)
 
-            added_cond_kwargs = {"text_embeds": pooled, "time_ids": time_ids}
-
-            noise = lowfreq_noise(latents, cfg.noise_lf_strength)
-            t = torch.randint(
-                t_low, t_high + 1, (batch,), device=DEVICE, dtype=torch.long
-            )
+            noise = torch.randn_like(latents)
+            t = sample_t(t_low, t_high, batch, DEVICE)
+            sigma = sigma_for_t(t)
 
             with torch.no_grad():
-                uniform_noisy = scheduler.add_noise(latents, noise, t)
+                uniform_noisy = add_noise(latents, noise, sigma)
 
                 capture.set_context(token_content, spatial_size)
-                with capture, unet.disable_adapter():
-                    with torch.amp.autocast("cuda", dtype=torch.float16):
-                        base_pred = unet(
-                            uniform_noisy.to(dtype=torch.float16),
-                            t,
-                            encoder_hidden_states=text_emb,
-                            added_cond_kwargs=added_cond_kwargs,
-                            encoder_attention_mask=encoder_mask,
-                        ).sample.float()
+                with capture, model.disable_adapter():
+                    base_pred = predict_velocity(
+                        model, uniform_noisy, sigma, text_emb
+                    ).float()
 
-                    attn_mask = capture.build_mask(spatial_size)
+                attn_mask = capture.build_mask(spatial_size)
 
-                denoised_latents = scheduler.predict_x0(
-                    uniform_noisy.float(), base_pred, t
-                )
+                denoised_latents = predict_x0(uniform_noisy, base_pred, sigma)
                 raw_diff = compute_perceptual_discrepancy([denoised_latents], [latents])
                 del denoised_latents
 
@@ -284,71 +253,64 @@ def train_segment(
 
             noise_scale = compute_spatial_noise_scale(
                 mask,
-                t.float() / 1000.0,
+                t / T_SCALE,
                 bg_boost=cfg.noise_bg_boost,
                 t_ramp=cfg.noise_t_ramp,
             )
             finite.update(finite_stages(noise_scale=noise_scale))
-            noisy_latents = scheduler.add_noise(
-                latents, noise, t, noise_scale=noise_scale
-            )
+            noisy_latents = add_noise(latents, noise, sigma, noise_scale=noise_scale)
 
             loss = compute_diffusion_loss(
-                unet,
+                model,
                 noisy_latents,
-                t,
+                sigma,
                 text_emb,
                 noise,
-                added_cond_kwargs=added_cond_kwargs,
+                latents,
                 noise_scale=noise_scale,
                 mask=mask,
                 bg_weight=cfg.loss_bg_weight,
-                alphas_cumprod=scheduler.alphas_cumprod,
                 snr_gamma=cfg.snr_gamma,
-                encoder_attention_mask=encoder_mask,
             )
 
-            # pyrefly: ignore [missing-attribute]
-            scaler.scale(loss / cfg.grad_accum_steps).backward()
+            (loss / cfg.grad_accum_steps).backward()
             loss_value = loss.item()
             if not math.isfinite(loss_value):
                 print(
                     f"\nNon-finite loss at step {step}: "
                     f"{first_nonfinite(finite)} went non-finite first; "
-                    f"t={t.tolist()}, latent {tuple(latents.shape[2:])}"
+                    f"t={[round(v, 1) for v in t.tolist()]}, "
+                    f"latent {tuple(latents.shape[2:])}"
                 )
             accum_loss += loss_value
 
             del noisy_latents, noise_scale, mask, base_pred, uniform_noisy
 
         if cfg.grad_clip_norm > 0.0:
-            # pyrefly: ignore [missing-attribute]
-            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(trainable, cfg.grad_clip_norm)
 
-        scaler.step(optimizer)
-        scaler.update()
+        if grads_finite(trainable):
+            optimizer.step()
+        else:
+            print(f"\nSkipped the update at step {step}: non-finite gradient")
 
         pbar.set_postfix(loss=f"{accum_loss / cfg.grad_accum_steps:.4f}")
 
         done = step + 1
         if cfg.save_every and done % cfg.save_every == 0 and done < cfg.train_steps:
-            save_lora(unet, os.path.join(cfg.output_dir, f"step{done}"), segment_name)
+            save_lora(model, os.path.join(cfg.output_dir, f"step{done}"), segment_name)
 
         if step % 20 == 0:
             torch.cuda.empty_cache()
 
-    del optimizer, scaler
+    del optimizer
     torch.cuda.empty_cache()
 
-    return unet
+    return model
 
 
-def build_sampler(
-    vae, text_encoders, tokenizers, min_size, seed, cfg, zero_uncond=True
-):
-    for encoder in text_encoders:
-        encoder.to(DEVICE)
+def build_sampler(vae, text, min_size, seed, cfg):
+    text.to(DEVICE)
 
     path = cfg.cache_file or (cache_path(cfg, seed) if cfg.cache_dir else "")
     if cfg.cache_file and not os.path.exists(path):
@@ -358,6 +320,7 @@ def build_sampler(
         cached = load_cache(path)
     else:
         print(f"Building latent cache (seed={seed})...")
+        vae.to(DEVICE)
         cached = build_cache(
             get_samples(
                 cfg.cache_size,
@@ -366,8 +329,7 @@ def build_sampler(
                 skip=seed * cfg.cache_size,
             ),
             vae,
-            text_encoders,
-            tokenizers,
+            text,
             DEVICE,
             total=cfg.cache_size,
             subset_prob=cfg.caption_subset_prob,
@@ -375,20 +337,15 @@ def build_sampler(
             seed=seed,
             workers=cfg.cache_workers,
         )
+        vae.to("cpu")
         if path:
             save_cache(cached, path)
             print(f"Saved latent cache to {path}")
 
-    empty_emb, empty_pooled, _, _ = encode_prompt("", text_encoders, tokenizers, DEVICE)
-    empty_emb = empty_emb.detach().to(dtype=torch.float16)
-    empty_pooled = empty_pooled.detach().to(dtype=torch.float16)
+    empty_emb, _, empty_valid = encode_prompt("", text, DEVICE)
+    empty_emb = empty_emb.detach()
 
-    if zero_uncond:
-        empty_emb = torch.zeros_like(empty_emb)
-        empty_pooled = torch.zeros_like(empty_pooled)
-
-    for encoder in text_encoders:
-        encoder.to("cpu")
+    text.to("cpu")
     torch.cuda.empty_cache()
 
     sampler = BucketSampler(cached, min_size)
@@ -405,7 +362,7 @@ def build_sampler(
     for bucket, idxs in sorted(sampler.groups.items(), key=lambda kv: -len(kv[1])):
         print(f"  {bucket[0]:>4}x{bucket[1]:<4}  {len(idxs)}")
 
-    return sampler, empty_emb, empty_pooled
+    return sampler, empty_emb, empty_valid
 
 
 def train(cfg: argparse.Namespace):
@@ -426,29 +383,17 @@ def train(cfg: argparse.Namespace):
         f"refresh_per_segment="
         f"{cfg.refresh_cache_per_segment}, lr={cfg.lr}, lora_rank={cfg.lora_rank}, "
         f"lora_alpha={cfg.lora_alpha}, bg_boost={cfg.noise_bg_boost}, "
-        f"lf_strength={cfg.noise_lf_strength}, "
         f"snr_gamma={cfg.snr_gamma}, cond_partial={cfg.cond_partial_prob}, "
-        f"mask_gain={cfg.mask_gain}, "
+        f"mask_gain={cfg.mask_gain}, compile={cfg.compile}, "
         f"caption_subset={cfg.caption_subset_prob}/{cfg.caption_subset_min}, "
         f"save_every={cfg.save_every}, cache_only={cfg.cache_only}, "
         f"resume={cfg.resume_dir or None}@{cfg.resume_step}, "
         f"output_dir={cfg.output_dir}"
     )
 
-    models = load_model()
+    models = load_model(device="cpu")
     vae = models["vae"]
-    text_encoders = models["text_encoders"]
-    tokenizers = models["tokenizers"]
-
-    scheduler = SpatiallyVaryingDDPMScheduler.from_config(
-        # pyrefly: ignore [missing-attribute]
-        models["pipe"].scheduler.config
-    )
-    scheduler.set_timesteps(NUM_INFERENCE_STEPS)
-
-    # pyrefly: ignore [missing-attribute]
-    models["pipe"].unet = None
-    torch.cuda.empty_cache()
+    text = models["text"]
 
     mask_builder = SubjectMaskBuilder(
         blur_sigma_start=cfg.mask_blur_sigma_start,
@@ -461,15 +406,7 @@ def train(cfg: argparse.Namespace):
 
     if cfg.cache_only:
         for cache_seed in dict.fromkeys(seed for _, _, seed in plan):
-            build_sampler(
-                vae,
-                text_encoders,
-                tokenizers,
-                min_size,
-                cache_seed,
-                cfg,
-                models["zero_uncond"],
-            )
+            build_sampler(vae, text, min_size, cache_seed, cfg)
             gc.collect()
         return
 
@@ -479,33 +416,21 @@ def train(cfg: argparse.Namespace):
             built = sampler = None
             gc.collect()
             torch.cuda.empty_cache()
-            built = (
-                cache_seed,
-                *build_sampler(
-                    vae,
-                    text_encoders,
-                    tokenizers,
-                    min_size,
-                    cache_seed,
-                    cfg,
-                    models["zero_uncond"],
-                ),
-            )
-        _, sampler, empty_emb, empty_pooled = built
+            built = (cache_seed, *build_sampler(vae, text, min_size, cache_seed, cfg))
+        _, sampler, empty_emb, empty_valid = built
 
-        unet = train_segment(
+        model = train_segment(
             segment_name=segment_name,
-            scheduler=scheduler,
             mask_builder=mask_builder,
             sampler=sampler,
             empty_emb=empty_emb,
-            empty_pooled=empty_pooled,
+            empty_valid=empty_valid,
             cfg=cfg,
         )
 
-        save_lora(unet, cfg.output_dir, segment_name)
+        save_lora(model, cfg.output_dir, segment_name)
 
-        del unet
+        del model
         gc.collect()
         torch.cuda.empty_cache()
 

@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 import torch
 from safetensors.torch import save_file
 
-from .sampler import ALL_SEGMENTS, adapter_weights
+from .io import LORA_PREFIX
+from .model import predict_velocity
+from .sampler import ALL_SEGMENTS, active_adapters, step_adapter_weights
 
 
 class _NormalizeGrad(torch.autograd.Function):
@@ -27,11 +29,6 @@ def normalize_grad(x: torch.Tensor, target_rms: float) -> torch.Tensor:
     if target_rms <= 0.0:
         return x
     return _NormalizeGrad.apply(x, target_rms)
-
-
-def active_adapters(adapters, weights) -> tuple[list[str], list[float]]:
-    pairs = [(name, weight) for name, weight in zip(adapters, weights) if weight != 0.0]
-    return [name for name, _ in pairs], [weight for _, weight in pairs]
 
 
 _UNKNOWN = object()
@@ -89,7 +86,7 @@ def save_chain_lora(unet, path: str, segment: str) -> int:
         for kind in ("lora_A", "lora_B"):
             suffix = f".{kind}.{segment}.weight"
             if name.endswith(suffix):
-                key = "unet." + name[: -len(suffix)] + f".{kind}.weight"
+                key = LORA_PREFIX + name[: -len(suffix)] + f".{kind}.weight"
                 out[key] = param.detach().float().cpu().contiguous()
 
     os.makedirs(path, exist_ok=True)
@@ -97,62 +94,42 @@ def save_chain_lora(unet, path: str, segment: str) -> int:
     return len(out)
 
 
-def _unet_eps(
+def _velocity(
     pipe,
     x,
     timestep,
     embeds,
-    pooled,
-    time_ids,
-    sigma,
     guidance,
     weights,
     use_lora,
     use_ckpt,
     adapters=ALL_SEGMENTS,
-    attention_mask=None,
     switch: AdapterSwitch | None = None,
 ) -> torch.Tensor:
     if switch is None:
         switch = AdapterSwitch(pipe)
 
-    def run(sample, prompt_embeds, add_text_embeds):
+    def run(sample, prompt_embeds):
         names, scales = active_adapters(adapters, weights) if use_lora else ([], [])
         switch.apply(names, scales)
 
-        model_in = torch.cat([sample, sample]) / ((sigma**2 + 1) ** 0.5)
-        with torch.amp.autocast("cuda", dtype=torch.float16):
-            out = pipe.unet(
-                model_in.to(dtype=torch.float16),
-                timestep,
-                encoder_hidden_states=prompt_embeds,
-                encoder_attention_mask=attention_mask,
-                added_cond_kwargs={
-                    "text_embeds": add_text_embeds,
-                    "time_ids": time_ids,
-                },
-            ).sample
-
+        out = predict_velocity(
+            pipe.transformer, torch.cat([sample, sample]), timestep, prompt_embeds
+        )
         uncond, cond = out.float().chunk(2)
         return uncond + guidance * (cond - uncond)
 
     if use_ckpt:
         # pyrefly: ignore [bad-return]
-        return torch.utils.checkpoint.checkpoint(
-            run, x, embeds, pooled, use_reentrant=False
-        )
-    return run(x, embeds, pooled)
+        return torch.utils.checkpoint.checkpoint(run, x, embeds, use_reentrant=False)
+    return run(x, embeds)
 
 
 def rollout_chain(
     pipe,
-    init_sigma: float,
     sigmas: torch.Tensor,
-    timesteps: torch.Tensor,
     latents: torch.Tensor,
     positive: torch.Tensor,
-    positive_pooled: torch.Tensor,
-    time_ids: torch.Tensor,
     anchor_at,
     raw_guidance,
     strength: float,
@@ -161,73 +138,56 @@ def rollout_chain(
     grad_target_rms: float,
     adapters=ALL_SEGMENTS,
     timestep_at=None,
-    attention_mask=None,
     teacher: Teacher | None = None,
 ) -> torch.Tensor:
-    steps = timesteps.shape[0]
-    last = steps - 1
-    x = latents.float() * init_sigma
-    if attention_mask is not None:
-        attention_mask = torch.cat([attention_mask, attention_mask])
-    sigma_values = sigmas[:steps].tolist()
-    deltas = (sigmas[1 : steps + 1] - sigmas[:steps]).tolist()
+    steps = sigmas.shape[0] - 1
+    x = latents.float()
+    sigma_values = sigmas.tolist()
     switch = AdapterSwitch(pipe)
 
     for index in range(steps):
         needs_grad = use_lora and index in grad_steps
-        weights = [0.0, 0.0, 0.0] if index == last else adapter_weights(index, strength)
-        anchor, anchor_pooled = anchor_at(index)
-        embeds = torch.cat([anchor, positive])
-        pooled = torch.cat([anchor_pooled, positive_pooled])
+        weights = step_adapter_weights(index, steps, strength)
+        embeds = torch.cat([anchor_at(index), positive])
 
-        sigma = sigma_values[index]
-        delta = deltas[index]
-        timestep = timesteps[index] if timestep_at is None else timestep_at(index)
+        delta = sigma_values[index + 1] - sigma_values[index]
+        timestep = sigmas[index] if timestep_at is None else timestep_at(index)
 
         carries = needs_grad or (x.requires_grad and torch.is_grad_enabled())
 
         with torch.set_grad_enabled(needs_grad):
             x_in = normalize_grad(x, grad_target_rms) if needs_grad else x
-            eps = _unet_eps(
+            velocity = _velocity(
                 pipe,
                 x_in,
                 timestep,
                 embeds,
-                pooled,
-                time_ids,
-                sigma,
                 raw_guidance(index),
                 weights,
                 use_lora,
                 needs_grad,
                 adapters,
-                attention_mask,
                 switch,
             )
 
         if teacher is not None and needs_grad:
-            teacher_anchor, teacher_pooled = teacher.anchor_at(index)
             with torch.no_grad():
-                target = _unet_eps(
+                target = _velocity(
                     pipe,
                     x.detach(),
                     timestep,
-                    torch.cat([teacher_anchor, positive]),
-                    torch.cat([teacher_pooled, positive_pooled]),
-                    time_ids,
-                    sigma,
+                    torch.cat([teacher.anchor_at(index), positive]),
                     teacher.raw_guidance(index),
                     weights,
                     teacher.use_lora,
                     False,
                     teacher.adapters,
-                    attention_mask,
                     switch,
                 )
-            teacher.losses.append((eps - target).pow(2).flatten(1).mean(1))
+            teacher.losses.append((velocity - target).pow(2).flatten(1).mean(1))
 
         with torch.set_grad_enabled(carries):
-            x_next = x_in + eps * delta
+            x_next = x_in + velocity * delta
 
         x = x_next if carries else x_next.detach()
 
