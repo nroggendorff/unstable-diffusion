@@ -361,7 +361,6 @@ def build_sampler(
         cached = build_cache(
             get_samples(
                 cfg.cache_size,
-                seed=seed,
                 shuffle_buffer=cfg.shuffle_buffer,
                 skip=seed * cfg.cache_size,
             ),
