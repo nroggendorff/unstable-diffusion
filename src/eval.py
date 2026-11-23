@@ -21,7 +21,13 @@ from .sampler import (
     PG_HI,
     PG_LO,
     PG_SPACES,
+    TF_BAND,
+    TF_DIRECTIONS,
+    TF_SAMPLES,
+    TF_SEED_OFFSET,
     anchor_generate,
+    rediverse_tf,
+    tf_estimate,
 )
 
 CLIP_ID = "openai/clip-vit-base-patch32"
@@ -111,6 +117,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pg_lo", type=float, default=PG_LO)
     parser.add_argument("--pg_hi", type=float, default=PG_HI)
     parser.add_argument("--pg_space", choices=PG_SPACES, default="latent")
+    parser.add_argument("--tf_steps", type=str, default="")
+    parser.add_argument("--tf_band", type=float, default=TF_BAND)
+    parser.add_argument("--tf_directions", type=int, default=TF_DIRECTIONS)
+    parser.add_argument("--tf_samples", type=int, default=TF_SAMPLES)
     parser.add_argument("--prompt_limit", type=int, default=0)
     parser.add_argument("--no_contact_sheets", action="store_true")
     parser.add_argument(
@@ -303,7 +313,8 @@ def _features_path(path: str) -> str:
 
 
 _UNPAIRED_ARGS = ("adapter_path", "output_dir", "compare", "no_contact_sheets")
-_BASE_FREE_ARGS = _UNPAIRED_ARGS + ("base_from", "strength")
+_LORA_ONLY_ARGS = ("tf_steps", "tf_band", "tf_directions", "tf_samples")
+_BASE_FREE_ARGS = _UNPAIRED_ARGS + ("base_from", "strength") + _LORA_ONLY_ARGS
 
 
 def reusable_base(prior: dict, args: dict, prompts: list, seed_list: list) -> dict:
@@ -465,6 +476,14 @@ def main():
 
     black = {"basin": 0, "lora": 0, "base": 0}
 
+    tf_steps = [int(s) for s in args.tf_steps.split(",") if s.strip()]
+    if tf_steps and (
+        args.seeds > TF_SEED_OFFSET or TF_SEED_OFFSET + args.tf_samples > 100
+    ):
+        raise ValueError(
+            f"--tf_steps needs --seeds <= {TF_SEED_OFFSET} and --tf_samples <= "
+            f"{100 - TF_SEED_OFFSET}, so direction seeds stay apart from eval seeds"
+        )
     seed_list = [
         [args.seed_base + index * 100 + s for s in range(args.seeds)]
         for index in range(len(prompts))
@@ -542,14 +561,7 @@ def main():
 
         for index, prompt in enumerate(tqdm(prompts, desc=label)):
             positive, positive_pooled, negative, negative_pooled = encoded[prompt]
-            images = anchor_generate(
-                pipe,
-                positive,
-                positive_pooled,
-                negative,
-                negative_pooled,
-                seeds=seed_list[index],
-                use_lora=use_lora,
+            sampling = dict(
                 guidance=args.guidance,
                 alpha=args.alpha,
                 sigma=args.sigma,
@@ -564,6 +576,36 @@ def main():
                 pg_space=args.pg_space,
                 **shared,
             )
+            directions = None
+            if use_lora and tf_steps:
+                directions = tf_estimate(
+                    pipe,
+                    positive,
+                    positive_pooled,
+                    negative,
+                    negative_pooled,
+                    seeds=[
+                        args.seed_base + index * 100 + TF_SEED_OFFSET + j
+                        for j in range(args.tf_samples)
+                    ],
+                    steps=tf_steps,
+                    count=args.tf_directions,
+                    **sampling,
+                )
+                spread = {k: round(float(s[0]), 2) for k, (_, s) in directions.items()}
+                print(f"tf directions {index:02d}: top spread per step {spread}")
+            with rediverse_tf(pipe, directions, seed_list[index], args.tf_band):
+                images = anchor_generate(
+                    pipe,
+                    positive,
+                    positive_pooled,
+                    negative,
+                    negative_pooled,
+                    seeds=seed_list[index],
+                    use_lora=use_lora,
+                    **sampling,
+                )
+            del directions
 
             black[label] += black_frames(images)
             features, text_feature = embed(clip, processor, images, prompt, device)

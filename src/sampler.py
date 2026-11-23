@@ -343,6 +343,84 @@ def particle_guidance(
         scheduler.step = original
 
 
+TF_SITE = "up_blocks.0.upsamplers.0"
+TF_DIRECTIONS = 8
+TF_BAND = 2.0
+TF_SAMPLES = 25
+TF_SEED_OFFSET = 50
+TF_ALPHA_SEED = 7_000_000
+
+
+def tf_directions(
+    samples: torch.Tensor, count: int = TF_DIRECTIONS
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x = samples.flatten(1).float()
+    x = x - x.mean(0, keepdim=True)
+    _, eigvecs = torch.linalg.eigh((x @ x.T).double())
+    top = eigvecs.flip(1)[:, :count].T.float()
+    directions = F.normalize(top @ x, dim=-1)
+    return directions, (x @ directions.T).std(0, unbiased=False)
+
+
+def tf_alphas(seed: int, step: int, count: int, band: float = TF_BAND) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(TF_ALPHA_SEED + 1009 * seed + step)
+    return (2.0 * torch.rand(count, generator=generator) - 1.0) * band
+
+
+def _count_unet_calls(unet, state: dict, last: int | None = None):
+    def hook(_module, _args):  # noqa: ARG001
+        state["step"] += 1
+        if last is not None and state["step"] > last:
+            raise _TFCaptured
+
+    return unet.register_forward_pre_hook(hook)
+
+
+class _TFCaptured(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def rediverse_tf(
+    pipe,
+    directions: dict[int, tuple[torch.Tensor, torch.Tensor]] | None,
+    seeds: list[int],
+    band: float = TF_BAND,
+    site: str = TF_SITE,
+):
+    if not directions:
+        yield
+        return
+
+    state = {"step": -1}
+    alphas = {
+        step: torch.stack([tf_alphas(seed, step, len(s), band) for seed in seeds])
+        for step, (_, s) in directions.items()
+    }
+
+    def add(_module, _args, output):  # noqa: ARG001
+        if state["step"] not in directions:
+            return None
+        u, s = directions[state["step"]]
+        if output.shape[0] != 2 * len(seeds):
+            raise ValueError(
+                f"{site} saw batch {output.shape[0]}, not 2 x {len(seeds)}"
+            )
+        alpha = alphas[state["step"]].to(u.device)
+        offset = ((alpha * s.to(u.device)) @ u).view(len(seeds), *output.shape[1:])
+        return output + torch.cat([offset, offset]).to(output.dtype)
+
+    hooks = [
+        _count_unet_calls(pipe.unet, state),
+        pipe.unet.get_submodule(site).register_forward_hook(add),
+    ]
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
 def anchor_generate(
     pipe,
     positive: torch.Tensor,
@@ -470,3 +548,52 @@ def anchor_generate(
     finally:
         pipe.disable_lora()
         torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def tf_estimate(
+    pipe,
+    positive: torch.Tensor,
+    positive_pooled: torch.Tensor,
+    negative: torch.Tensor,
+    negative_pooled: torch.Tensor,
+    seeds: list[int],
+    steps: list[int],
+    batch: int = 8,
+    count: int = TF_DIRECTIONS,
+    site: str = TF_SITE,
+    **sampling,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+    state = {"step": -1}
+    captured: dict[int, list] = {step: [] for step in steps}
+
+    def grab(_module, _args, output):  # noqa: ARG001
+        if state["step"] in captured:
+            captured[state["step"]].append(output[output.shape[0] // 2 :].clone())
+
+    hooks = [
+        _count_unet_calls(pipe.unet, state, max(steps)),
+        pipe.unet.get_submodule(site).register_forward_hook(grab),
+    ]
+    try:
+        for start in range(0, len(seeds), batch):
+            state["step"] = -1
+            try:
+                anchor_generate(
+                    pipe,
+                    positive,
+                    positive_pooled,
+                    negative,
+                    negative_pooled,
+                    seeds=seeds[start : start + batch],
+                    use_lora=False,
+                    **sampling,
+                )
+            except _TFCaptured:
+                pass
+    finally:
+        for hook in hooks:
+            hook.remove()
+    return {
+        step: tf_directions(torch.cat(rows), count) for step, rows in captured.items()
+    }

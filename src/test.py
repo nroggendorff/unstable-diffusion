@@ -95,6 +95,8 @@ from .sampler import (
     PG_POOL,
     PG_SEMANTIC_SIDE,
     PG_SPACES,
+    TF_BAND,
+    TF_SITE,
     adapter_weights,
     cond_noise_plan,
     early_weight,
@@ -104,6 +106,9 @@ from .sampler import (
     prior_deviation,
     prior_latents,
     repulsion,
+    rediverse_tf,
+    tf_alphas,
+    tf_directions,
 )
 from .scheduler import (
     LATENT_DC_STD,
@@ -2622,6 +2627,335 @@ def test_alpha_skip():
         check(f"plain {mode} is kept", tensor is not None)
 
 
+def _tiny_sdxl_unet() -> Any:
+    from diffusers import UNet2DConditionModel
+
+    unet: Any = UNet2DConditionModel(
+        sample_size=16,
+        in_channels=4,
+        out_channels=4,
+        down_block_types=("DownBlock2D", "CrossAttnDownBlock2D"),
+        up_block_types=("CrossAttnUpBlock2D", "UpBlock2D"),
+        block_out_channels=(8, 16),
+        layers_per_block=1,
+        cross_attention_dim=16,
+        attention_head_dim=(2, 4),
+        norm_num_groups=4,
+        addition_embed_type="text_time",
+        addition_time_embed_dim=4,
+        projection_class_embeddings_input_dim=8 + 6 * 4,
+    )
+    return unet.eval().requires_grad_(False)
+
+
+def _sdxl_loop(unet, latents, positive, negative, pooled, steps, guidance=3.0):
+    batch = latents.shape[0]
+    time_ids = torch.tensor([[16.0, 16.0, 0.0, 0.0, 16.0, 16.0]]).repeat(2 * batch, 1)
+    embeds = torch.cat([negative, positive])
+    added = {"text_embeds": torch.cat([pooled * 0.0, pooled]), "time_ids": time_ids}
+    x = latents
+    for i in range(steps):
+        t = torch.tensor(900.0 - 100.0 * i)
+        out = unet(
+            torch.cat([x] * 2) * 0.5,
+            t,
+            encoder_hidden_states=embeds,
+            added_cond_kwargs=added,
+            return_dict=False,
+        )[0]
+        uncond, cond = out.chunk(2)
+        x = x - 0.1 * (uncond + guidance * (cond - uncond))
+    return x
+
+
+def test_rediverse_tf():
+    import types
+
+    generator = torch.Generator().manual_seed(0)
+    axes = torch.linalg.qr(torch.randn(64, 3, generator=generator))[0].T
+    coords = torch.randn(25, 3, generator=generator) * torch.tensor([5.0, 3.0, 1.0])
+    noise = 0.01 * torch.randn(25, 64, generator=generator)
+    samples = (coords @ axes + noise + 2.0).view(25, 4, 4, 4)
+    directions, spread = tf_directions(samples, 3)
+    centred = samples.flatten(1) - samples.flatten(1).mean(0)
+    eigvals, eigvecs = torch.linalg.eigh((centred @ centred.T).double())
+    reference = torch.stack(
+        [
+            (eigvals[-1 - k].sqrt() * eigvecs[:, -1 - k]).std(unbiased=False)
+            for k in range(3)
+        ]
+    ).float()
+    check(
+        "TF directions are orthonormal",
+        torch.allclose(directions @ directions.T, torch.eye(3), atol=1e-5),
+    )
+    check(
+        "TF spread is ReDiverse's std(sqrt(lambda_k) v_k)",
+        torch.allclose(spread, reference, rtol=1e-4),
+        f"{spread.tolist()} vs {reference.tolist()}",
+    )
+    check(
+        "TF directions lie in the planted span, largest spread first",
+        (directions @ axes.T).norm(dim=1).min().item() > 0.999
+        and bool((spread[:-1] > spread[1:]).all()),
+    )
+
+    alphas = tf_alphas(1003, 0, 8)
+    check(
+        "TF coefficients are fixed by seed and step and stay in the band",
+        torch.equal(alphas, tf_alphas(1003, 0, 8))
+        and not torch.equal(alphas, tf_alphas(1004, 0, 8))
+        and not torch.equal(alphas, tf_alphas(1003, 4, 8))
+        and alphas.abs().max().item() <= TF_BAND,
+    )
+
+    unet = _tiny_sdxl_unet()
+    pipe = types.SimpleNamespace(unet=unet)
+    site = unet.get_submodule(TF_SITE)
+    seeds = [7, 9]
+    latents = torch.randn(2, 4, 16, 16, generator=generator)
+    positive = torch.randn(1, 5, 16, generator=generator).expand(2, -1, -1)
+    negative = torch.randn(1, 5, 16, generator=generator).expand(2, -1, -1)
+    pooled = torch.randn(1, 8, generator=generator).expand(2, -1)
+
+    def run(steer):
+        seen = []
+        with rediverse_tf(pipe, steer, seeds):
+            hook = site.register_forward_hook(lambda _m, _a, out: seen.append(out))
+            final = _sdxl_loop(unet, latents, positive, negative, pooled, 3)
+            hook.remove()
+        return seen, final
+
+    plain, plain_final = run(None)
+    width = plain[0][0].numel()
+    u = torch.nn.functional.normalize(
+        torch.randn(2, width, generator=generator), dim=-1
+    )
+    s = torch.tensor([1.0, 0.5])
+    steered, steered_final = run({1: (u, s)})
+    alpha = torch.stack([tf_alphas(seed, 1, 2) for seed in seeds])
+    offset = ((alpha * s) @ u).view(2, *plain[1].shape[1:])
+    check(
+        "TF leaves the steps before its own untouched",
+        torch.equal(steered[0], plain[0]),
+    )
+    check(
+        "TF adds sum_k alpha_k s_k u_k per seed to both CFG halves at its step",
+        torch.allclose(steered[1] - plain[1], torch.cat([offset, offset]), atol=1e-5),
+    )
+    check(
+        "TF changes the sample and removes its hooks on exit",
+        not torch.allclose(steered_final, plain_final)
+        and not unet._forward_pre_hooks
+        and not site._forward_hooks,
+    )
+
+
+def test_probe():
+    from .probe import (
+        _cond_half,
+        block_output,
+        block_profile,
+        block_stats,
+        capture_unet_inputs,
+        centred_gram,
+        hook_points,
+        paired_ratios,
+        plan_groups,
+        relative_error,
+        step_adapter_weights,
+    )
+
+    print("\n--- probe: block variance and participation ratio ---")
+    torch.manual_seed(0)
+    n, d, k, scale = 8, 40, 3, 2.0
+    basis, _ = torch.linalg.qr(torch.randn(d, k, dtype=torch.float64))
+    coords = torch.randn(n, k, dtype=torch.float64)
+    coords, _ = torch.linalg.qr(coords - coords.mean(0, keepdim=True))
+    offset = torch.randn(1, d, dtype=torch.float64) * 10.0
+    x = scale * coords @ basis.T + offset
+    stats = block_stats(centred_gram(x), d)
+    check(
+        "k equal orthogonal directions give PR = k",
+        abs(stats["pr"] - k) < 1e-9,
+        f"{stats['pr']:.6f}",
+    )
+    check(
+        "TV is the per-direction variance times k, after centring",
+        abs(stats["tv"] - k * scale**2 / n) < 1e-9
+        and abs(stats["conc"] - scale**2 / n) < 1e-9,
+        f"tv={stats['tv']:.6f}",
+    )
+    check("PC1 holds 1/k of the variance", abs(stats["pc1_share"] - 1 / k) < 1e-9)
+    rank1 = torch.randn(n, 1, dtype=torch.float64) @ torch.randn(
+        1, d, dtype=torch.float64
+    )
+    check(
+        "a rank-one spread gives PR = 1",
+        abs(block_stats(centred_gram(rank1 + offset), d)["pr"] - 1.0) < 1e-9,
+    )
+    general = torch.randn(n, d, dtype=torch.float64) * torch.linspace(0.1, 3.0, d)
+    centred = general - general.mean(0, keepdim=True)
+    eigs = torch.linalg.eigvalsh(centred.T @ centred / n).clamp_min(0.0)
+    want_pr = float(eigs.sum() ** 2 / eigs.pow(2).sum())
+    got = block_stats(centred_gram(general), d)
+    check(
+        "PR and TV match the covariance spectrum taken directly",
+        abs(got["pr"] - want_pr) < 1e-9 and abs(got["tv"] - float(eigs.sum())) < 1e-9,
+        f"pr {got['pr']:.4f} vs {want_pr:.4f}",
+    )
+    scaled = block_stats(centred_gram(5.0 * general), d)
+    check(
+        "scaling activations scales TV by its square and leaves PR alone",
+        abs(scaled["tv"] / got["tv"] - 25.0) < 1e-9
+        and abs(scaled["pr"] - got["pr"]) < 1e-9,
+    )
+    chunked = centred_gram(general.float(), chunk_bytes=8 * n * 3)
+    check(
+        "the chunked Gram equals the direct centred Gram",
+        torch.allclose(chunked, centred @ centred.T, atol=1e-4),
+    )
+
+    dims = [("a", 10), ("b", 30), ("c", 5), ("d", 100), ("e", 1)]
+    groups = plan_groups(dims, 2, 2, 2 * 2 * 40)
+    flat = [entry for group in groups for entry in group]
+    check(
+        "block groups keep every block once, in order, within budget",
+        flat == dims
+        and all(
+            len(g) == 1 or sum(size for _, size in g) * 2 * 2 <= 2 * 2 * 40
+            for g in groups
+        ),
+        str([[name for name, _ in g] for g in groups]),
+    )
+
+    steps, strength = NUM_INFERENCE_STEPS, 0.8
+    sampler_weights = {0: adapter_weights(0, strength)}
+    for i in range(steps):
+        sampler_weights[i + 1] = (
+            [0.0, 0.0, 0.0] if i + 1 == steps - 1 else adapter_weights(i + 1, strength)
+        )
+    check(
+        "the probe sets each step's adapters as anchor_generate's callback does",
+        all(
+            step_adapter_weights(i, steps, strength) == sampler_weights[i]
+            for i in range(steps)
+        ),
+    )
+
+    unet = _tiny_sdxl_unet()
+    points = hook_points(unet)
+    names = [name for name, _ in points]
+    check(
+        "hook points are unique modules with unique names",
+        len(set(names)) == len(names)
+        and len({id(m) for _, m in points}) == len(points),
+        f"{len(points)} points",
+    )
+
+    batch = 3
+    latents = torch.randn(batch, 4, 16, 16)
+    positive = torch.randn(1, 5, 16).expand(batch, -1, -1)
+    negative = torch.randn(1, 5, 16).expand(batch, -1, -1)
+    pooled = torch.randn(1, 8).expand(batch, -1)
+    calls = []
+    counter = unet.register_forward_pre_hook(lambda *_: calls.append(1))
+    captured = capture_unet_inputs(
+        unet,
+        [0, 2],
+        batch,
+        lambda: _sdxl_loop(unet, latents, positive, negative, pooled, 5),
+    )
+    counter.remove()
+    check("capture stops the sampler after the last probed step", len(calls) == 3)
+    first = captured[0]
+    check(
+        "the captured inputs are the conditional half of the CFG batch",
+        torch.equal(first["args"][0], latents * 0.5)
+        and torch.equal(first["kwargs"]["encoder_hidden_states"], positive)
+        and torch.equal(first["kwargs"]["added_cond_kwargs"]["text_embeds"], pooled)
+        and first["kwargs"]["added_cond_kwargs"]["time_ids"].shape == (batch, 6),
+    )
+    with torch.no_grad():
+        replayed = unet(*captured[2]["args"], **captured[2]["kwargs"])[0]
+    check(
+        "replaying a captured step reproduces the sampler's conditional output",
+        relative_error(replayed, captured[2]["output"]) < 1e-5,
+        f"{relative_error(replayed, captured[2]['output']):.1e}",
+    )
+    whole = torch.randn(batch, 4)
+    kept = _cond_half(whole, batch)
+    check(
+        "without CFG the inputs are kept whole",
+        isinstance(kept, torch.Tensor) and torch.equal(kept, whole),
+    )
+
+    second = capture_unet_inputs(
+        unet,
+        [2],
+        2,
+        lambda: _sdxl_loop(
+            unet,
+            torch.randn(2, 4, 16, 16),
+            positive[:2],
+            negative[:2],
+            pooled[:2],
+            5,
+        ),
+    )
+    batches = [captured[2], second[2]]
+    roomy, error = block_profile(unet, batches, points, 1e12)
+    tight, _ = block_profile(unet, batches, points, 1.0)
+    check(
+        "every hook point gets a profile, in execution order",
+        list(roomy) == names,
+        f"replay error {error:.1e}",
+    )
+    check(
+        "splitting blocks into groups does not change the values",
+        all(
+            roomy[name]["pr"] == tight[name]["pr"]
+            and roomy[name]["tv"] == tight[name]["tv"]
+            for name in names
+        ),
+    )
+    staged: dict[str, list] = {name: [] for name in names}
+    hooks = [
+        module.register_forward_hook(
+            lambda m, a, out, name=name: staged[name].append(  # noqa: ARG005
+                block_output(out).flatten(1)
+            )
+        )
+        for name, module in points
+    ]
+    with torch.no_grad():
+        for inputs in batches:
+            unet(*inputs["args"], **inputs["kwargs"])
+    for hook in hooks:
+        hook.remove()
+    worst = 0.0
+    for name in names:
+        acts = torch.cat(staged[name]).double()
+        acts = acts - acts.mean(0, keepdim=True)
+        spectrum = torch.linalg.eigvalsh(acts @ acts.T / acts.shape[0]).clamp_min(0.0)
+        pr = float(spectrum.sum() ** 2 / spectrum.pow(2).sum())
+        worst = max(worst, abs(roomy[name]["pr"] - pr) / pr)
+    check(
+        "profiles equal the spectrum of activations hooked from a plain forward",
+        worst < 1e-5,
+        f"max relative PR gap {worst:.1e}",
+    )
+
+    baseline = [{"x": {"pr": 4.0, "tv": 1.0}}, {"x": {"pr": 6.0, "tv": 2.0}}]
+    doubled = [{"x": {"pr": 8.0, "tv": 1.0}}, {"x": {"pr": 12.0, "tv": 2.0}}]
+    same, _ = paired_ratios(baseline, baseline, "pr")["x"]
+    ratio, _ = paired_ratios(doubled, baseline, "pr")["x"]
+    check(
+        "paired ratios read 1 for identical arms and 2 for doubled PR",
+        same == 0.0 and abs(math.exp(ratio) - 2.0) < 1e-12,
+    )
+
+
 def main() -> int:
     torch.manual_seed(0)
     random.seed(0)
@@ -2646,6 +2980,7 @@ def main() -> int:
     test_sampler_parity()
     test_cond_noise()
     test_particle_guidance()
+    test_rediverse_tf()
     test_eval_metrics()
     test_paired_deltas()
     test_space_metrics()
@@ -2665,6 +3000,7 @@ def main() -> int:
     test_sampling_chunk_mask()
     test_clip_by_exposure()
     test_rl_reward()
+    test_probe()
 
     print()
     if _failures:
