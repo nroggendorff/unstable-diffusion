@@ -67,10 +67,20 @@ class FeatureSpaces(torch.nn.Module):
         }
 
 
+def standardize(
+    raw: torch.Tensor, center: torch.Tensor, scale: torch.Tensor, blocks
+) -> torch.Tensor:
+    z = (raw.float() - center) / (scale + 1e-6)
+    parts = torch.split(z, list(blocks), dim=-1)
+    return torch.cat([b / b.shape[-1] ** 0.5 for b in parts], -1)
+
+
+def style_vectors(raw: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    reference = reference.float()
+    return standardize(raw, reference.mean(0), reference.std(0), VGG_BLOCKS)
+
+
 def project(space: str, raw: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     if space == "content":
         return F.normalize(raw.float(), dim=-1)
-    reference = reference.float()
-    z = (raw.float() - reference.mean(0)) / (reference.std(0) + 1e-6)
-    blocks = torch.split(z, list(VGG_BLOCKS), dim=-1)
-    return F.normalize(torch.cat([b / b.shape[-1] ** 0.5 for b in blocks], -1), dim=-1)
+    return F.normalize(style_vectors(raw, reference), dim=-1)

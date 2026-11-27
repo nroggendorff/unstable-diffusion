@@ -30,6 +30,7 @@ def get_config() -> argparse.Namespace:
     add("lr", float, 1e-4)
     add("lora_rank", int, 32)
     add("lora_alpha", int, 32)
+    add("lora_targets", str, "all")
     add("grad_clip_norm", float, 1.0)
 
     add("mask_blur_sigma_start", float, 7.0)

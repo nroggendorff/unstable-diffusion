@@ -1,3 +1,5 @@
+import re
+
 import torch
 
 from diffusers import (
@@ -21,6 +23,12 @@ LR = 1e-4
 LORA_RANK = 32
 LORA_ALPHA = 32
 LORA_TARGET_MODULES = ["to_k", "to_q", "to_v", "to_out.0"]
+LORA_TARGETS = {
+    "all": LORA_TARGET_MODULES,
+    "down_mid": r"(down_blocks\.\d+|mid_block)\.attentions\.\d+\..*\.("
+    + "|".join(map(re.escape, LORA_TARGET_MODULES))
+    + ")",
+}
 
 SEGMENT_TIMESTEP_RANGES = {
     "early": (595, 999),
@@ -32,11 +40,17 @@ SINGLE_ADAPTER = "all"
 SINGLE_ADAPTER_RANGE = (1, 999)
 
 
-def get_lora_config(rank: int = LORA_RANK, alpha: int = LORA_ALPHA):
+def get_lora_config(
+    rank: int = LORA_RANK, alpha: int = LORA_ALPHA, targets: str = "all"
+):
+    if targets not in LORA_TARGETS:
+        raise ValueError(
+            f"lora targets must be one of {sorted(LORA_TARGETS)}, not {targets!r}"
+        )
     return LoraConfig(
         r=rank,
         lora_alpha=alpha,
-        target_modules=LORA_TARGET_MODULES,
+        target_modules=LORA_TARGETS[targets],
         inference_mode=False,
     )
 

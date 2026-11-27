@@ -55,7 +55,12 @@ from .encoding import (
     split_clauses,
     subset_caption,
 )
-from .model import EARLY_SEG, NUM_INFERENCE_STEPS, SEGMENT_TIMESTEP_RANGES
+from .model import (
+    EARLY_SEG,
+    NUM_INFERENCE_STEPS,
+    SEGMENT_TIMESTEP_RANGES,
+    get_lora_config,
+)
 from .curate import basin_radius, select
 from .eval import (
     PROMPTS,
@@ -65,6 +70,7 @@ from .eval import (
     _base_row,
     adherence,
     angular_spread,
+    first_prompts,
     mean_se,
     paired_deltas,
     radius,
@@ -970,7 +976,9 @@ def test_space_metrics():
     same = space_deltas(base, base, spaces)
     check(
         "identical sets give zero content and style deltas",
-        set(same) == {f"{s}_{m}" for s in SPACES for m in ("spread", "radius")}
+        set(same)
+        == {f"{s}_{m}" for s in SPACES for m in ("spread", "radius")}
+        | {"style_distance", "style_basin_distance"}
         and all(abs(row["delta"]) < 1e-6 for row in same.values()),
         str({k: round(v["delta"], 8) for k, v in same.items()}),
     )
@@ -983,23 +991,61 @@ def test_space_metrics():
     }
     moved = space_deltas(toward, base, spaces)
     check(
-        "moving every image toward the basin gives negative content and style radius",
-        moved["content_radius"]["delta"] < 0 and moved["style_radius"]["delta"] < 0,
+        "moving every image toward the basin gives negative content and style radius "
+        "and a smaller Euclidean distance from the basin",
+        moved["content_radius"]["delta"] < 0
+        and moved["style_radius"]["delta"] < 0
+        and moved["style_basin_distance"]["delta"] < 0,
         f"content {moved['content_radius']['delta']:+.4f} "
-        f"style {moved['style_radius']['delta']:+.4f}",
+        f"style {moved['style_radius']['delta']:+.4f} "
+        f"basin distance {moved['style_basin_distance']['delta']:+.4f}",
     )
     summary_toward = space_summary(toward, spaces)
     summary_base = space_summary(base, spaces)
     check(
-        "a paired radius delta equals the difference of the pass summaries",
-        all(
-            abs(
-                moved[f"{s}_radius"]["delta"]
-                - (summary_toward[f"{s}_radius"] - summary_base[f"{s}_radius"])
-            )
-            < 1e-5
-            for s in SPACES
+        "every paired delta equals the difference of the pass summaries",
+        set(summary_base) == set(moved)
+        and all(
+            abs(moved[k]["delta"] - (summary_toward[k] - summary_base[k])) < 1e-5
+            for k in moved
         ),
+    )
+
+    pool = torch.cat([basin["style"]] + base["style"])
+
+    def whiten(features):
+        z = (features - pool.mean(0)) / (pool.std(0) + 1e-6)
+        parts = torch.split(z, list(VGG_BLOCKS), dim=-1)
+        return torch.cat([b / b.shape[-1] ** 0.5 for b in parts], -1)
+
+    def mean_pair_distance(features):
+        d = torch.cdist(features, features)
+        return d[torch.triu(torch.ones_like(d, dtype=torch.bool), diagonal=1)].mean()
+
+    hand = sum(float(mean_pair_distance(whiten(f))) for f in base["style"]) / 3
+    centre = whiten(basin["style"]).mean(0)
+    hand_basin = float((whiten(torch.cat(base["style"])) - centre).norm(dim=-1).mean())
+    check(
+        "style_distance is styledist.py's measure and style_basin_distance is the "
+        "distance to the basin's mean in the same space",
+        abs(summary_base["style_distance"] - hand) < 1e-4
+        and abs(summary_base["style_basin_distance"] - hand_basin) < 1e-4,
+        f"{summary_base['style_distance']:.5f} vs {hand:.5f}, "
+        f"{summary_base['style_basin_distance']:.5f} vs {hand_basin:.5f}",
+    )
+    offset = 3.0 * pool.std(0) * torch.randn(dim)
+    shifted = {
+        "content": base["content"],
+        "style": [f + offset for f in base["style"]],
+    }
+    drifted = space_deltas(shifted, base, spaces)
+    check(
+        "a shift shared by every image leaves style_distance alone and moves "
+        "style_spread",
+        abs(drifted["style_distance"]["delta"]) < 1e-4
+        and abs(drifted["style_spread"]["delta"]) > 0.05,
+        f"distance {drifted['style_distance']['delta']:+.2e} "
+        f"spread {drifted['style_spread']['delta']:+.4f}",
     )
 
 
@@ -1022,7 +1068,13 @@ def test_base_reuse():
             lambda: reusable_base(prior, dict(args, guidance=6.0), prompts, seeds),
         ),
         ("seeds", lambda: reusable_base(prior, args, prompts, [[1, 2], [3, 4]])),
-        ("prompts", lambda: reusable_base(prior, args, prompts[:1], seeds[:1])),
+        ("prompts", lambda: reusable_base(prior, args, prompts[1:], seeds[1:])),
+        (
+            "more prompts",
+            lambda: reusable_base(
+                prior, args, prompts + ["a cat"], seeds + [[1200, 1201]]
+            ),
+        ),
     ):
         try:
             call()
@@ -1030,8 +1082,52 @@ def test_base_reuse():
             refused.append(name)
     check(
         "a prior differing in a base setting, seeds or prompts is refused",
-        refused == ["guidance", "seeds", "prompts"],
+        refused == ["guidance", "seeds", "prompts", "more prompts"],
         str(refused),
+    )
+
+    def rows(offset: float) -> list:
+        return [torch.full((2, 3), offset + p) for p in range(2)]
+
+    stored: dict = dict(
+        prior,
+        basin=torch.ones(4),
+        text=torch.arange(2.0)[:, None].expand(2, 4),
+        lora=rows(10.0),
+        base=rows(20.0),
+        spaces={
+            space: {
+                "basin": torch.arange(4.0)[:, None].expand(4, 3),
+                "lora": rows(30.0),
+                "base": rows(40.0),
+            }
+            for space in SPACES
+        },
+    )
+    head = reusable_base(stored, dict(args, prompt_limit=1), prompts[:1], seeds[:1])
+    check(
+        "a prior's first prompts are reusable on their own, sliced prompt by prompt",
+        head["prompts"] == prompts[:1]
+        and head["seed_list"] == seeds[:1]
+        and len(head["base"]) == 1
+        and bool((head["base"][0] == 20.0).all())
+        and head["text"].shape[0] == 1
+        and torch.equal(head["basin"], stored["basin"])
+        and all(
+            head["spaces"][s]["basin"][:, 0].tolist() == [0.0, 1.0]
+            and len(head["spaces"][s]["base"]) == 1
+            and bool((head["spaces"][s]["base"][0] == 40.0).all())
+            for s in SPACES
+        ),
+    )
+    check(
+        "slicing leaves the stored prior whole",
+        len(stored["base"]) == 2
+        and all(stored["spaces"][s]["basin"].shape[0] == 4 for s in SPACES),
+    )
+    check(
+        "first_prompts returns a record unchanged at or past its own length",
+        first_prompts(stored, 2) is stored and first_prompts(stored, 5) is stored,
     )
     check(
         "a prior that predates a flag pairs with that flag's default",
@@ -1413,6 +1509,72 @@ def test_lora_resume():
             except (ValueError, FileNotFoundError):
                 raised = True
             check(f"resume check rejects {bad or 'a missing segment'}", raised)
+
+
+def _module_tree(names) -> torch.nn.Module:
+    root = torch.nn.Module()
+    for name in names:
+        parent = root
+        *path, leaf = name.split(".")
+        for part in path:
+            if not hasattr(parent, part):
+                parent.add_module(part, torch.nn.Module())
+            parent = parent.get_submodule(part)
+        parent.add_module(leaf, torch.nn.Linear(4, 4))
+    return root
+
+
+def test_lora_targets():
+    print("\n--- model: LoRA target sets ---")
+    from peft import get_peft_model
+
+    attention = [
+        f"{block}.attentions.{i}.transformer_blocks.{j}.attn{a}.{leaf}"
+        for block, i, j in (
+            ("down_blocks.1", 0, 0),
+            ("down_blocks.2", 1, 9),
+            ("mid_block", 0, 4),
+            ("up_blocks.0", 0, 0),
+            ("up_blocks.1", 2, 1),
+        )
+        for a in (1, 2)
+        for leaf in ("to_q", "to_k", "to_v", "to_out.0")
+    ]
+    others = [
+        "down_blocks.1.attentions.0.proj_in",
+        "down_blocks.0.resnets.0.time_emb_proj",
+        "up_blocks.0.attentions.0.proj_out",
+        "time_embedding.linear_1",
+    ]
+    down_mid = {n for n in attention if not n.startswith("up_blocks")}
+
+    def wrapped(targets: str) -> set:
+        model = get_peft_model(
+            # pyrefly: ignore [bad-argument-type]
+            _module_tree(attention + others),
+            get_lora_config(2, 2, targets),
+        )
+        suffix = ".lora_A.default.weight"
+        return {
+            n.removeprefix("base_model.model.").removesuffix(suffix)
+            for n, _ in model.named_parameters()
+            if n.endswith(suffix)
+        }
+
+    got = wrapped("all")
+    check("all wraps every attention linear and nothing else", got == set(attention))
+    got = wrapped("down_mid")
+    check(
+        "down_mid wraps the down and mid attention linears only",
+        got == down_mid,
+        f"{len(got)} of {len(down_mid)}",
+    )
+    try:
+        get_lora_config(2, 2, "up")
+        raised = False
+    except ValueError:
+        raised = True
+    check("unknown LoRA targets are refused", raised)
 
 
 def test_latent_cache_persistence():
@@ -2987,6 +3149,7 @@ def main() -> int:
     test_base_reuse()
     test_segment_plan()
     test_lora_resume()
+    test_lora_targets()
     test_latent_cache_persistence()
     test_curation()
     test_cache_chunk_trim()

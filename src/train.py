@@ -185,8 +185,13 @@ def train_segment(
     print(f"\nTraining segment: {segment_name}")
     t_low, t_high = TIMESTEP_RANGES[segment_name]
 
-    # pyrefly: ignore [bad-argument-type]
-    unet = get_peft_model(load_unet(), get_lora_config(cfg.lora_rank, cfg.lora_alpha))
+    unet = get_peft_model(
+        # pyrefly: ignore [bad-argument-type]
+        load_unet(),
+        get_lora_config(cfg.lora_rank, cfg.lora_alpha, cfg.lora_targets),
+    )
+    wrapped = sum(1 for name, _ in unet.named_parameters() if "lora_A" in name)
+    print(f"LoRA targets {cfg.lora_targets}: {wrapped} modules")
     if cfg.resume_dir:
         loaded = load_lora(unet, cfg.resume_dir, segment_name)
         print(
@@ -424,7 +429,8 @@ def train(cfg: argparse.Namespace):
         f"cache_size={cfg.cache_size}, shuffle_buffer={cfg.shuffle_buffer}, "
         f"refresh_per_segment="
         f"{cfg.refresh_cache_per_segment}, lr={cfg.lr}, lora_rank={cfg.lora_rank}, "
-        f"lora_alpha={cfg.lora_alpha}, bg_boost={cfg.noise_bg_boost}, "
+        f"lora_alpha={cfg.lora_alpha}, lora_targets={cfg.lora_targets}, "
+        f"bg_boost={cfg.noise_bg_boost}, "
         f"lf_strength={cfg.noise_lf_strength}, "
         f"snr_gamma={cfg.snr_gamma}, cond_partial={cfg.cond_partial_prob}, "
         f"mask_gain={cfg.mask_gain}, "

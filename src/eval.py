@@ -11,7 +11,7 @@ from transformers import CLIPModel, CLIPProcessor
 
 from .config import default_output_dir
 from .encoding import encode_for_sampling
-from .features import SPACES, FeatureSpaces, project
+from .features import SPACES, FeatureSpaces, project, style_vectors
 from .inference import ADAPTER_BASE_PATH, load_pipe, make_two_row_grid
 from .model import NUM_INFERENCE_STEPS
 from .sampler import (
@@ -190,6 +190,15 @@ def angular_spread(features: torch.Tensor) -> float:
     return (1.0 - sim[upper]).mean().item()
 
 
+def pairwise_distance(features: torch.Tensor) -> float:
+    n = features.shape[0]
+    if n < 2:
+        return 0.0
+    distance = torch.cdist(features, features)
+    upper = torch.triu(torch.ones_like(distance, dtype=torch.bool), diagonal=1)
+    return distance[upper].mean().item()
+
+
 def radius(features: torch.Tensor, basin: torch.Tensor) -> float:
     return (1.0 - features @ basin).mean().item()
 
@@ -222,6 +231,11 @@ def space_reference(spaces: dict, space: str) -> tuple[torch.Tensor, torch.Tenso
     return pool, basin
 
 
+def style_frame(reference: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    pool, _ = space_reference(reference, "style")
+    return pool, style_vectors(reference["style"]["basin"], pool).mean(0)
+
+
 def space_summary(rows: dict[str, list], reference: dict) -> dict:
     out = {}
     for space in SPACES:
@@ -231,6 +245,12 @@ def space_summary(rows: dict[str, list], reference: dict) -> dict:
             projected
         )
         out[f"{space}_radius"] = radius(torch.cat(projected), basin)
+    pool, centre = style_frame(reference)
+    vectors = [style_vectors(f, pool) for f in rows["style"]]
+    out["style_distance"] = sum(pairwise_distance(v) for v in vectors) / len(vectors)
+    out["style_basin_distance"] = (
+        (torch.cat(vectors) - centre).norm(dim=-1).mean().item()
+    )
     return out
 
 
@@ -246,6 +266,15 @@ def space_deltas(
             [angular_spread(c) - angular_spread(b) for c, b in zip(fc, fb)]
         )
         rows[f"{space}_radius"] = (torch.cat(fb) @ basin) - (torch.cat(fc) @ basin)
+    pool, centre = style_frame(reference)
+    vc = [style_vectors(f, pool) for f in candidate["style"]]
+    vb = [style_vectors(f, pool) for f in baseline["style"]]
+    rows["style_distance"] = torch.tensor(
+        [pairwise_distance(c) - pairwise_distance(b) for c, b in zip(vc, vb)]
+    )
+    rows["style_basin_distance"] = (torch.cat(vc) - centre).norm(dim=-1) - (
+        torch.cat(vb) - centre
+    ).norm(dim=-1)
     return {
         name: dict(zip(("delta", "se"), mean_se(values)))
         for name, values in rows.items()
@@ -299,7 +328,7 @@ def print_deltas(title: str, deltas: dict) -> None:
         tail = "" if name == "displacement" else f"  t={t:+.1f}"
         if "n" in row:
             tail += f"  ({row['n']} pairs with neither image textual)"
-        print(f"  {name:15s} {row['delta']:{sign}.4f} +- {row['se']:.4f}{tail}")
+        print(f"  {name:20s} {row['delta']:{sign}.4f} +- {row['se']:.4f}{tail}")
 
 
 def black_frames(images) -> int:
@@ -312,13 +341,44 @@ def _features_path(path: str) -> str:
     return path if path.endswith(".pt") else os.path.join(path, "eval", "features.pt")
 
 
-_UNPAIRED_ARGS = ("adapter_path", "output_dir", "compare", "no_contact_sheets")
+_UNPAIRED_ARGS = (
+    "adapter_path",
+    "output_dir",
+    "compare",
+    "no_contact_sheets",
+    "prompt_limit",
+)
 _LORA_ONLY_ARGS = ("tf_steps", "tf_band", "tf_directions", "tf_samples")
 _BASE_FREE_ARGS = _UNPAIRED_ARGS + ("base_from", "strength") + _LORA_ONLY_ARGS
 
 
+def first_prompts(record: dict, count: int) -> dict:
+    total = len(record["prompts"])
+    if count >= total:
+        return record
+    out = dict(record)
+    for key in ("prompts", "seed_list", "text", "lora", "base"):
+        if key in record:
+            out[key] = record[key][:count]
+    if "spaces" in record:
+        out["spaces"] = {
+            space: {
+                "basin": rows["basin"][: count * (rows["basin"].shape[0] // total)],
+                "lora": rows["lora"][:count],
+                "base": rows["base"][:count],
+            }
+            for space, rows in record["spaces"].items()
+        }
+    return out
+
+
 def reusable_base(prior: dict, args: dict, prompts: list, seed_list: list) -> dict:
-    if prior["prompts"] != list(prompts) or prior["seed_list"] != seed_list:
+    count = len(prompts)
+    if (
+        count > len(prior["prompts"])
+        or prior["prompts"][:count] != list(prompts)
+        or prior["seed_list"][:count] != seed_list
+    ):
         raise ValueError("--base_from eval used different prompts or seeds")
     prior_args, args = _with_defaults(prior["args"]), _with_defaults(args)
     differing = sorted(
@@ -328,7 +388,7 @@ def reusable_base(prior: dict, args: dict, prompts: list, seed_list: list) -> di
     )
     if differing:
         raise ValueError(f"--base_from eval differs in {', '.join(differing)}")
-    return prior
+    return first_prompts(prior, count)
 
 
 def _base_row(sheet_path: str, size: tuple[int, int], count: int) -> list:
@@ -359,6 +419,16 @@ def _textual_line(label: str, row: dict) -> str:
 def compare(baseline_path: str, candidate_path: str) -> dict:
     baseline = torch.load(_features_path(baseline_path), weights_only=True)
     candidate = torch.load(_features_path(candidate_path), weights_only=True)
+    count = min(len(baseline["prompts"]), len(candidate["prompts"]))
+    if count < max(len(baseline["prompts"]), len(candidate["prompts"])):
+        print(
+            f"Pairing the first {count} prompts (baseline has "
+            f"{len(baseline['prompts'])}, candidate {len(candidate['prompts'])})."
+        )
+    baseline, candidate = (
+        first_prompts(baseline, count),
+        first_prompts(candidate, count),
+    )
     for key in ("prompts", "seed_list"):
         if baseline[key] != candidate[key]:
             raise ValueError(f"Cannot pair: the two evals differ in {key}")
@@ -493,11 +563,16 @@ def main():
     prior_sheets = ""
     if args.base_from:
         prior_path = _features_path(args.base_from)
-        prior = reusable_base(
-            torch.load(prior_path, weights_only=True), vars(args), prompts, seed_list
-        )
+        stored = torch.load(prior_path, weights_only=True)
+        prior = reusable_base(stored, vars(args), prompts, seed_list)
         prior_sheets = os.path.join(os.path.dirname(prior_path), "sheets")
-        print(f"Reusing the basin and base passes of {prior_path}")
+        subset = (
+            f" (first {len(prompts)} of {len(stored['prompts'])} prompts)"
+            if len(prompts) < len(stored["prompts"])
+            else ""
+        )
+        print(f"Reusing the basin and base passes of {prior_path}{subset}")
+        del stored
 
     spaces_model = None
     if prior is None or "spaces" in prior:
@@ -718,6 +793,10 @@ def main():
                 f"style_spread={row['style_spread']:.4f}  "
                 f"style_radius={row['style_radius']:.4f}"
             )
+            print(
+                f"{'':>5}  style_distance={row['style_distance']:.4f}  "
+                f"style_basin_distance={row['style_basin_distance']:.4f}"
+            )
 
     print_deltas("lora - base", metrics["lora_vs_base"])
     if any(black.values()):
@@ -735,6 +814,9 @@ def main():
         "posters and comic pages (textual, radius_plain); adherence is the only "
         "brake. CLIP spread and radius track subject, not style: content_* is "
         "DINOv2 (no text bias), style_* is VGG19 channel statistics. "
+        "style_spread and style_radius are angles around the basin + base pool's "
+        "centre and move when a whole row shifts; style_distance (between seeds) and "
+        "style_basin_distance (from the basin) are Euclidean in the same space. "
         "Look at the sheets."
     )
 
