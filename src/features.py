@@ -1,3 +1,5 @@
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 import torchvision
@@ -14,6 +16,10 @@ VGG_LAYERS = (1, 6, 11, 20, 29)
 VGG_BLOCKS = (64, 64, 128, 128, 256, 256, 512, 512, 512, 512)
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+DIVERSITY_ID = "facebook/dinov2-small"
+DIVERSITY_LAYER = 6
+DIVERSITY_SIDE = 224
+DINO_PATCH = 14
 
 
 def load_vgg_features() -> torch.nn.Sequential:
@@ -67,10 +73,67 @@ class FeatureSpaces(torch.nn.Module):
         }
 
 
+def standardize(
+    raw: torch.Tensor, center: torch.Tensor, scale: torch.Tensor, blocks
+) -> torch.Tensor:
+    z = (raw.float() - center) / (scale + 1e-6)
+    parts = torch.split(z, list(blocks), dim=-1)
+    return torch.cat([b / b.shape[-1] ** 0.5 for b in parts], -1)
+
+
+def style_vectors(raw: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    reference = reference.float()
+    return standardize(raw, reference.mean(0), reference.std(0), VGG_BLOCKS)
+
+
 def project(space: str, raw: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     if space == "content":
         return F.normalize(raw.float(), dim=-1)
-    reference = reference.float()
-    z = (raw.float() - reference.mean(0)) / (reference.std(0) + 1e-6)
-    blocks = torch.split(z, list(VGG_BLOCKS), dim=-1)
-    return F.normalize(torch.cat([b / b.shape[-1] ** 0.5 for b in blocks], -1), dim=-1)
+    return F.normalize(style_vectors(raw, reference), dim=-1)
+
+
+def dino_size(height: int, width: int, side: int = DIVERSITY_SIDE) -> tuple[int, int]:
+    scale = side / min(height, width)
+    rows, cols = (
+        DINO_PATCH * max(1, round(n * scale / DINO_PATCH)) for n in (height, width)
+    )
+    return rows, cols
+
+
+class DiversitySpace(torch.nn.Module):
+    def __init__(self, dino: torch.nn.Module | None = None):
+        super().__init__()
+        model: Any = AutoModel.from_pretrained(DIVERSITY_ID) if dino is None else dino
+        self.dino = model
+        self.width = int(model.config.hidden_size)
+        self.requires_grad_(False)
+        self.eval()
+        self.center: torch.Tensor | None = None
+        self.scale: torch.Tensor | None = None
+
+    def train(self, mode: bool = True):  # noqa: ARG002
+        return super().train(False)
+
+    def raw(self, pixels: torch.Tensor) -> torch.Tensor:
+        mean = torch.tensor(IMAGENET_MEAN, device=pixels.device).view(1, 3, 1, 1)
+        std = torch.tensor(IMAGENET_STD, device=pixels.device).view(1, 3, 1, 1)
+        x = ((pixels.float() + 1.0) / 2.0 - mean) / std
+        x = _resize(x, dino_size(*x.shape[-2:]))
+        out = self.dino(pixel_values=x, output_hidden_states=True)
+        patches = out.hidden_states[DIVERSITY_LAYER][:, 1:].float()
+        cls = out.pooler_output.float()
+        return torch.cat([cls, patches.mean(1), patches.std(1)], -1)
+
+    def fit(self, raw: torch.Tensor):
+        if raw.shape[0] < 2:
+            raise ValueError("the diversity space needs at least two samples to fit")
+        self.center = raw.float().mean(0)
+        self.scale = raw.float().std(0)
+
+    def standardize(self, raw: torch.Tensor) -> torch.Tensor:
+        if self.center is None or self.scale is None:
+            raise RuntimeError("fit the diversity space on calibration samples first")
+        return standardize(raw, self.center, self.scale, (self.width,) * 3)
+
+    def forward(self, pixels: torch.Tensor) -> torch.Tensor:
+        return self.standardize(self.raw(pixels))

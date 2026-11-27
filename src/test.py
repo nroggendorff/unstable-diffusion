@@ -73,7 +73,17 @@ from .eval import (
     space_summary,
     textual_probability,
 )
-from .features import SPACES, VGG_BLOCKS, project
+from .features import (
+    DIVERSITY_LAYER,
+    DIVERSITY_SIDE,
+    SPACES,
+    VGG_BLOCKS,
+    DiversitySpace,
+    dino_size,
+    project,
+    standardize,
+    style_vectors,
+)
 from .inference import make_two_row_grid
 from .io import load_lora, save_lora
 from .loss import compute_diffusion_loss, min_snr_weight
@@ -82,8 +92,14 @@ from .rl import (
     clip_by_exposure,
     composed_prompt,
     decode_pixels,
+    diversity_penalty,
     floor_penalty,
+    group_distances,
+    repeat_plan,
+    repeat_rows,
     scaled_bucket,
+    sibling_distance,
+    term_latent_grads,
 )
 from .sampler import (
     ALL_SEGMENTS,
@@ -2529,6 +2545,326 @@ def test_rl_reward():
     )
 
 
+def test_diversity_term():
+    print("\n--- RL: sibling diversity term ---")
+    torch.manual_seed(31)
+    normalize = torch.nn.functional.normalize
+
+    dim = sum(VGG_BLOCKS)
+    reference = torch.randn(30, dim) * (torch.rand(dim) * 9 + 1) + torch.randn(dim)
+    raw = torch.randn(4, dim)
+    z = (raw - reference.mean(0)) / (reference.std(0) + 1e-6)
+    blocks = torch.split(z, list(VGG_BLOCKS), dim=-1)
+    unnormalized = torch.cat([b / b.shape[-1] ** 0.5 for b in blocks], -1)
+    by_hand = normalize(unnormalized, dim=-1)
+    check(
+        "the style projection is unchanged by the standardize refactor",
+        torch.equal(project("style", raw, reference), by_hand),
+    )
+    check(
+        "style vectors are the unnormalized projection, and standardize builds them",
+        torch.equal(style_vectors(raw, reference), unnormalized)
+        and torch.equal(
+            standardize(raw, reference.mean(0), reference.std(0), VGG_BLOCKS),
+            unnormalized,
+        ),
+    )
+
+    sizes = {shape: dino_size(*shape) for shape in ((768, 768), (624, 912), (912, 624))}
+    check(
+        "DINOv2 input keeps aspect at short side 224 in whole patches",
+        sizes[(768, 768)] == (DIVERSITY_SIDE, DIVERSITY_SIDE)
+        and all(
+            min(s) == DIVERSITY_SIDE and s[0] % 14 == 0 and s[1] % 14 == 0
+            for s in sizes.values()
+        )
+        and sizes[(624, 912)] == sizes[(912, 624)][::-1]
+        and abs(sizes[(624, 912)][1] - 224 * 912 / 624) <= 7,
+        str(sizes),
+    )
+
+    from transformers import Dinov2Config, Dinov2Model
+
+    config = Dinov2Config.from_dict(
+        dict(
+            hidden_size=24,
+            num_hidden_layers=DIVERSITY_LAYER,
+            num_attention_heads=2,
+            mlp_ratio=2,
+            image_size=56,
+            patch_size=14,
+        )
+    )
+    space = DiversitySpace(Dinov2Model(config))
+    pixels = torch.rand(5, 3, 96, 64) * 2 - 1
+    raw_stats = space.raw(pixels)
+    try:
+        space.standardize(raw_stats)
+        refused = False
+    except RuntimeError:
+        refused = True
+    check("standardizing before calibration is refused", refused)
+    try:
+        space.fit(raw_stats[:1])
+        lonely = False
+    except ValueError:
+        lonely = True
+    check("fitting on a single sample is refused", lonely)
+    space.fit(raw_stats)
+    check(
+        "raw stats are CLS, patch mean and patch std at the model width",
+        tuple(raw_stats.shape) == (5, 3 * 24),
+        str(tuple(raw_stats.shape)),
+    )
+    with torch.no_grad():
+        hidden = space.dino(
+            pixel_values=torch.nn.functional.interpolate(
+                (
+                    (pixels + 1) / 2
+                    - torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+                )
+                / torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1),
+                size=dino_size(96, 64),
+                mode="bilinear",
+                antialias=True,
+                align_corners=False,
+            ),
+            output_hidden_states=True,
+        )
+    patches = hidden.hidden_states[DIVERSITY_LAYER][:, 1:]
+    check(
+        "patch statistics come from the configured layer, CLS token excluded",
+        torch.allclose(raw_stats[:, 24:48], patches.mean(1), atol=1e-5)
+        and torch.allclose(raw_stats[:, 48:], patches.std(1), atol=1e-5)
+        and torch.allclose(raw_stats[:, :24], hidden.pooler_output, atol=1e-5),
+    )
+    fitted = space.standardize(raw_stats)
+    block_energy = [
+        float(part.pow(2).sum(-1).mean()) for part in torch.split(fitted, 24, dim=-1)
+    ]
+    check(
+        "each block of the fitted samples carries equal weight",
+        all(abs(e - 4 / 5) < 1e-3 for e in block_energy),
+        " / ".join(f"{e:.4f}" for e in block_energy),
+    )
+    assert space.center is not None and space.scale is not None
+    shifted = standardize(
+        raw_stats,
+        space.center + torch.randn_like(space.center) * 5.0,
+        space.scale,
+        (24, 24, 24),
+    )
+    check(
+        "distances do not depend on the centre",
+        torch.allclose(
+            torch.cdist(shifted, shifted), torch.cdist(fitted, fitted), atol=1e-4
+        ),
+    )
+    image = pixels[:2].clone().requires_grad_(True)
+    embedded = space(image)
+    (embedded[0] - embedded[1]).norm().backward()
+    image_grad = image.grad
+    assert image_grad is not None
+    check(
+        "the diversity embedding does not detach: gradient reaches the pixels",
+        float(image_grad.abs().sum()) > 0,
+        f"|grad| {float(image_grad.abs().sum()):.3e}",
+    )
+    check(
+        "an image is at distance zero from itself",
+        float(sibling_distance(embedded[:1].detach(), embedded[:1, None].detach()))
+        < 1e-6,
+    )
+
+    groups = torch.randn(3, 4, 16)
+    brute = [
+        float((groups[g, i] - groups[g, j]).norm())
+        for g in range(3)
+        for i in range(4)
+        for j in range(i + 1, 4)
+    ]
+    check(
+        "calibration distances are every within-group pair once",
+        torch.allclose(group_distances(groups), torch.tensor(brute), atol=1e-5),
+        f"{group_distances(groups).numel()} pairs",
+    )
+
+    base = torch.randn(1, 16)
+    near = base + 0.02 * torch.randn(1, 16)
+    far = base + 3.0 * normalize(torch.randn(1, 16), dim=-1)
+    siblings = torch.stack([near, far], 1)
+    floor, temperature = 1.0, 0.05
+
+    def penalty_and_grad(vector, sibling_set, linear):
+        point = vector.clone().requires_grad_(True)
+        distance = sibling_distance(point, sibling_set)
+        value = diversity_penalty(distance, floor, temperature, linear).sum()
+        value.backward()
+        grad = point.grad
+        assert grad is not None
+        return distance.detach(), value.detach(), grad
+
+    distance, _, grad = penalty_and_grad(base, siblings, False)
+    check(
+        "sibling distances are Euclidean per sibling",
+        torch.allclose(
+            distance[0], torch.stack([(base - near).norm(), (base - far).norm()])
+        )
+        and float(distance[0, 0]) < floor < float(distance[0, 1]),
+        str(distance.tolist()),
+    )
+    stepped = base - 0.01 * grad
+    check(
+        "a step down the penalty moves the sample away from its too-similar sibling",
+        float(sibling_distance(stepped, siblings)[0, 0]) > float(distance[0, 0]),
+    )
+    _, far_value, far_grad = penalty_and_grad(base, far[:, None], False)
+    check(
+        "a sibling already past the floor gets no push",
+        float(far_value) < 1e-6 and float(far_grad.abs().max()) < 1e-6,
+        f"penalty {float(far_value):.2e}",
+    )
+    _, _, linear_grad = penalty_and_grad(base, far[:, None], True)
+    away = (base - far) / (base - far).norm()
+    check(
+        "the linear arm pushes every pair apart at unit rate, however far",
+        torch.allclose(linear_grad, -away, atol=1e-5),
+        f"max diff {(linear_grad + away).abs().max().item():.2e}",
+    )
+
+    rows = torch.arange(3.0).view(3, 1, 1).expand(3, 2, 2)
+    pooled_rows = torch.arange(3.0).view(3, 1)
+    calls = []
+
+    def anchor_at(index):
+        calls.append(index)
+        return rows + index, pooled_rows + index
+
+    def raw_guidance(index):
+        return 5.0 + index
+
+    anchors, guidance = repeat_plan((anchor_at, raw_guidance), 4)
+    anchor, pooled = anchors(7)
+    check(
+        "sibling rows repeat each policy row's plan in place",
+        tuple(anchor.shape) == (12, 2, 2)
+        and all(
+            float(anchor[i * 4 + j, 0, 0]) == i + 7
+            and float(pooled[i * 4 + j, 0]) == i + 7
+            for i in range(3)
+            for j in range(4)
+        )
+        and guidance is raw_guidance
+        and calls == [7],
+    )
+    check(
+        "one sibling row per policy row leaves the plan and tensors alone",
+        repeat_plan((anchor_at, raw_guidance), 1)[0] is anchor_at
+        and repeat_rows(rows, 1) is rows
+        and torch.equal(
+            repeat_rows(pooled_rows, 2)[:, 0], torch.tensor([0, 0, 1, 1, 2, 2.0])
+        ),
+    )
+
+    class CondUNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
+
+        def forward(self, sample, t, encoder_hidden_states, **kwargs):  # noqa: ARG002
+            added = kwargs["added_cond_kwargs"]
+            mask = kwargs["encoder_attention_mask"]
+            text = encoder_hidden_states.float() * mask.float().unsqueeze(-1)
+            shift = (
+                text.mean((1, 2))
+                + added["text_embeds"].float().mean(1)
+                + added["time_ids"].float().mean(1)
+            )
+            return SimpleNamespace(
+                sample=self.conv(sample.float()) + shift.view(-1, 1, 1, 1)
+            )
+
+    chain_unet = CondUNet()
+    chain_pipe = SimpleNamespace(
+        unet=chain_unet,
+        enable_lora=lambda: None,
+        disable_lora=lambda: None,
+        set_adapters=lambda *args, **kwargs: None,  # noqa: ARG005
+    )
+    chain_steps = 6
+    chain_sigmas = torch.linspace(8.0, 0.0, chain_steps + 1)
+    chain_timesteps = torch.linspace(900.0, 50.0, chain_steps)
+    positive = torch.randn(2, 5, 16)
+    positive_pooled = torch.randn(2, 12)
+    negative = torch.randn(2, 5, 16)
+    negative_pooled = torch.randn(2, 12)
+    chunk_mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
+    time_ids = torch.tensor([[64.0, 64, 0, 0, 64, 64], [64.0, 64, 0, 0, 64, 64]] * 2)
+
+    def plan_at(index):
+        return negative + 0.1 * index, negative_pooled - 0.1 * index
+
+    def plan_guidance(index):
+        return 4.0 + 0.5 * index
+
+    def chain(start, rows):
+        anchors, guidance = repeat_plan((plan_at, plan_guidance), rows)
+        with torch.no_grad():
+            return rollout_chain(
+                chain_pipe,
+                8.05,
+                chain_sigmas,
+                chain_timesteps,
+                start,
+                repeat_rows(positive, rows),
+                repeat_rows(positive_pooled, rows),
+                repeat_rows(time_ids, rows),
+                anchors,
+                guidance,
+                1.0,
+                True,
+                set(),
+                0.0,
+                attention_mask=repeat_rows(chunk_mask, rows),
+            )
+
+    policy_start = torch.randn(2, 4, 8, 8)
+    policy_out = chain(policy_start, 1)
+    sibling_out = chain(repeat_rows(policy_start, 3), 3)
+    fresh_out = chain(torch.randn(6, 4, 8, 8), 3)
+    check(
+        "a sibling started from its policy row's noise reproduces that row exactly",
+        torch.allclose(sibling_out, repeat_rows(policy_out, 3), atol=1e-5)
+        and not torch.allclose(policy_out[0], policy_out[1], atol=1e-3),
+        f"max diff {(sibling_out - repeat_rows(policy_out, 3)).abs().max().item():.2e}",
+    )
+    check(
+        "siblings from fresh noise differ from the policy row",
+        float((fresh_out - repeat_rows(policy_out, 3)).flatten(1).abs().amax(1).min())
+        > 1e-3,
+    )
+
+    latents = torch.randn(2, 3, requires_grad=True)
+    other = torch.randn(2, requires_grad=True)
+    norms = term_latent_grads(
+        {
+            "doubled": (latents * 2.0).sum(1),
+            "elsewhere": other * 3.0,
+            "constant": torch.zeros(2),
+        },
+        latents,
+    )
+    check(
+        "per-term latent gradients: norm of d(mean term)/d(latent), "
+        "None when the term never reaches it, skipped without grad",
+        set(norms) == {"doubled", "elsewhere"}
+        and abs((norms["doubled"] or 0.0) - 6**0.5) < 1e-6
+        and norms["elsewhere"] is None
+        and latents.grad is None,
+        str(norms),
+    )
+
+
 def test_rms_split():
     print("\n--- embedding jitter across two encoder blocks ---")
     reference = torch.cat(
@@ -3000,6 +3336,7 @@ def main() -> int:
     test_sampling_chunk_mask()
     test_clip_by_exposure()
     test_rl_reward()
+    test_diversity_term()
     test_probe()
 
     print()
