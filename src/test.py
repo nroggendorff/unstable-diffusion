@@ -103,10 +103,13 @@ from .sampler import (
     PG_SPACES,
     TF_BAND,
     TF_SITE,
+    TR_PARALLEL,
     adapter_weights,
     cond_noise_plan,
+    density_correct,
     early_weight,
     lied_timestep,
+    nearest_other,
     particle_guidance,
     pg_grid,
     prior_deviation,
@@ -115,6 +118,8 @@ from .sampler import (
     rediverse_tf,
     tf_alphas,
     tf_directions,
+    token_push,
+    token_repel,
 )
 from .scheduler import (
     LATENT_DC_STD,
@@ -811,6 +816,67 @@ def test_sampler_parity():
         f"max gap {toy_gap:.2e}",
     )
 
+    def ref_nearest_other(unit, owner, dtype, budget=1 << 26):
+        total = unit.shape[0]
+        keys = unit.to(dtype)
+        rows = max(1, budget // total)
+        nearest = torch.empty(total, dtype=torch.long, device=unit.device)
+        for start in range(0, total, rows):
+            stop = min(start + rows, total)
+            similarity = keys[start:stop] @ keys.T
+            similarity.masked_fill_(
+                owner[start:stop, None] == owner[None, :], -math.inf
+            )
+            nearest[start:stop] = similarity.argmax(-1)
+        return nearest
+
+    def ref_token_push(tokens, delta, theta=45.0, generator=None):
+        normalize = torch.nn.functional.normalize
+        batch, count, dim = tokens.shape
+        if batch < 2 or delta <= 0.0:
+            return tokens
+        flat = tokens.reshape(batch * count, dim).float()
+        unit = normalize(flat, dim=-1)
+        owner = torch.arange(batch, device=tokens.device).repeat_interleave(count)
+        nearest = ref_nearest_other(unit, owner, tokens.dtype)
+        ref = unit[nearest]
+        cos = (unit * ref).sum(-1, keepdim=True)
+        away = normalize(cos * unit - ref, dim=-1)
+        parallel = (cos.squeeze(-1) > 0.99).nonzero().squeeze(-1)
+        if parallel.numel():
+            pair = torch.minimum(parallel, nearest[parallel])
+            keys, slot = torch.unique(pair, return_inverse=True)
+            draw = torch.randn(len(keys), dim, generator=generator, device=unit.device)[
+                slot
+            ]
+            draw = torch.where((parallel == pair)[:, None], draw, -draw)
+            here = unit[parallel]
+            away[parallel] = normalize(
+                draw - (draw * here).sum(-1, keepdim=True) * here, dim=-1
+            )
+        moved = unit + math.tan(math.radians(delta)) * away
+        past = (moved * ref).sum(-1, keepdim=True) < 0
+        moved = torch.where(past, unit - cos * ref, moved)
+        pushed = normalize(moved, dim=-1) * flat.norm(dim=-1, keepdim=True)
+        eligible = cos > math.cos(math.radians(theta))
+        return torch.where(eligible, pushed, flat).view(tokens.shape).to(tokens.dtype)
+
+    tokens = torch.randn(1, 12, 16) + 0.6 * torch.randn(3, 12, 16)
+    tokens[1, 3] = tokens[0, 3]
+    pushes = [
+        (
+            token_push(tokens, delta, 45.0, torch.Generator().manual_seed(2)),
+            ref_token_push(tokens, delta, 45.0, torch.Generator().manual_seed(2)),
+        )
+        for delta in (10.0, 30.0)
+    ]
+    push_gap = max((a - b).abs().max().item() for a, b in pushes)
+    check(
+        "sampler.token_push matches the reference copy, twins included",
+        push_gap == 0.0 and not torch.equal(pushes[0][0], tokens),
+        f"max gap {push_gap:.2e}",
+    )
+
 
 def test_eval_metrics():
     print("\n--- eval metrics ---")
@@ -1060,6 +1126,11 @@ def test_base_reuse():
     check(
         "a prior differing only in adapter, strength and base_from is reusable",
         reusable_base(prior, candidate, prompts, seeds) is prior,
+    )
+    check(
+        "a LoRA-only sampler knob (TokenRepel) does not block base reuse",
+        reusable_base(prior, dict(args, tr_delta=10.0, tr_preserve=0), prompts, seeds)
+        is prior,
     )
     refused = []
     for name, call in (
@@ -2913,6 +2984,204 @@ def test_rediverse_tf():
     )
 
 
+def _degrees(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    normalize = torch.nn.functional.normalize
+    cos = (normalize(a.double(), dim=-1) * normalize(b.double(), dim=-1)).sum(-1)
+    return torch.rad2deg(torch.acos(cos.clamp(-1.0, 1.0)))
+
+
+def test_token_repel():
+    print("\n--- sampler: TokenRepel ---")
+    normalize = torch.nn.functional.normalize
+    generator = torch.Generator().manual_seed(0)
+    centre = torch.randn(8, generator=generator)
+    tokens = centre + 0.9 * torch.randn(3, 6, 8, generator=generator)
+    tokens[0, 5] = tokens[0, 4]
+    tokens[2, 4:] = -2.0 * centre + 0.1 * torch.randn(2, 8, generator=generator)
+    flat = tokens.reshape(-1, 8)
+    unit = normalize(flat, dim=-1)
+    owner = torch.arange(3).repeat_interleave(6)
+    similarity = unit @ unit.T
+    similarity[owner[:, None] == owner[None, :]] = -math.inf
+    best_cos, best = similarity.max(-1)
+    nearest = nearest_other(unit, owner, torch.float32)
+    check(
+        "TokenRepel's neighbour is the nearest token of another image",
+        torch.equal(nearest, best) and owner[nearest[4]].item() != 0,
+        f"token (0,4)'s twin is in its own image; picked image {owner[nearest[4]]}",
+    )
+    check(
+        "the chunked neighbour search equals the full one",
+        torch.equal(nearest_other(unit, owner, torch.float32, budget=1), nearest),
+    )
+
+    delta, theta = 15.0, 60.0
+    out = token_push(tokens, delta, theta).reshape(-1, 8)
+    eligible = best_cos > math.cos(math.radians(theta))
+    ref = unit[best]
+    turned = _degrees(out, ref) - _degrees(flat, ref)
+    check(
+        "an eligible token turns exactly delta further from its neighbour, norm kept",
+        bool(eligible.any())
+        and best_cos.max().item() < TR_PARALLEL
+        and torch.allclose(
+            turned[eligible], torch.full_like(turned[eligible], delta), atol=1e-3
+        )
+        and torch.allclose(
+            _degrees(out, flat)[eligible],
+            torch.full_like(turned[eligible], delta),
+            atol=1e-3,
+        )
+        and torch.allclose(out.norm(dim=-1), flat.norm(dim=-1), rtol=1e-5),
+        f"{int(eligible.sum())} of {len(eligible)} eligible, turned "
+        f"{turned[eligible].min():.4f}-{turned[eligible].max():.4f}",
+    )
+    check(
+        "a token with no neighbour inside theta is untouched",
+        bool((~eligible).any()) and torch.equal(out[~eligible], flat[~eligible]),
+        f"{int((~eligible).sum())} ineligible",
+    )
+    check(
+        "a lone image gets no push",
+        torch.equal(token_push(tokens[:1], delta, theta), tokens[:1]),
+    )
+
+    pair = torch.tensor([[[1.0, 0.0, 0.0]], [[0.75**0.5, 0.5, 0.0]]])
+    capped = token_push(pair, 80.0, 89.0)
+    check(
+        "a push past 90 degrees stops at 90 from the neighbour",
+        abs(_degrees(capped[0, 0], pair[1, 0]).item() - 90.0) < 1e-3
+        and abs(_degrees(capped[1, 0], pair[0, 0]).item() - 90.0) < 1e-3,
+    )
+
+    twins = torch.tensor([1.0, 2.0, 3.0, 0.5]).view(1, 1, 4).repeat(2, 1, 1)
+    split = token_push(twins, 10.0, 45.0, torch.Generator().manual_seed(3))
+    again = token_push(twins, 10.0, 45.0, torch.Generator().manual_seed(3))
+    other = token_push(twins, 10.0, 45.0, torch.Generator().manual_seed(4))
+    check(
+        "identical tokens split along one random tangent, mirrored, fixed by the generator",
+        abs(_degrees(split[0, 0], split[1, 0]).item() - 20.0) < 1e-3
+        and abs(_degrees(split[0, 0], twins[0, 0]).item() - 10.0) < 1e-3
+        and torch.equal(split, again)
+        and not torch.allclose(split, other),
+    )
+
+    rows = torch.randn(9, 4, 3, 3, generator=generator)
+    fixed = density_correct(rows, 3)
+    toward = rows[3:6] - rows[:3]
+    before = ((rows[6:] - rows[3:6]) * toward).sum(1)
+    after = ((fixed[6:] - fixed[3:6]) * toward).sum(1)
+    keep = (before >= 0)[:, None].expand_as(rows[6:])
+    check(
+        "the density guard removes only a shift against the guidance direction",
+        torch.equal(fixed[:6], rows[:6])
+        and bool((before < 0).any())
+        and after[before < 0].abs().max().item() < 1e-5
+        and torch.allclose(fixed[6:][keep], rows[6:][keep], atol=1e-6),
+        f"{int((before < 0).sum())} of {before.numel()} positions corrected",
+    )
+
+    unet = _tiny_sdxl_unet()
+    pipe = SimpleNamespace(unet=unet)
+    seeds = [7, 9]
+    latents = torch.randn(2, 4, 16, 16, generator=generator)
+    positive = torch.randn(1, 5, 16, generator=generator).expand(2, -1, -1)
+    negative = torch.randn(1, 5, 16, generator=generator).expand(2, -1, -1)
+    pooled = torch.randn(1, 8, generator=generator).expand(2, -1)
+    attn_name = next(n for n, _ in unet.named_modules() if n.endswith(".attn1"))
+    first_attn = unet.get_submodule(attn_name)
+
+    def run(delta, preserve=True, lo=0.5):
+        seen: dict[str, list] = {k: [] for k in ("rows", "attn", "out", "raw", "fixed")}
+
+        def keep(key, pick=lambda o: o):
+            return lambda _m, _a, o: seen[key].append(pick(o).clone())
+
+        outer = [
+            unet.conv_in.register_forward_pre_hook(
+                lambda _m, a: seen["rows"].append(a[0].shape[0])
+            ),
+            unet.mid_block.register_forward_hook(keep("raw")),
+            unet.register_forward_hook(keep("out", lambda o: o[0])),
+        ]
+        with token_repel(pipe, seeds, 4, delta, 80.0, lo, preserve):
+            inner = [
+                first_attn.register_forward_hook(keep("attn")),
+                unet.mid_block.register_forward_hook(keep("fixed")),
+            ]
+            final = _sdxl_loop(unet, latents, positive, negative, pooled, 3)
+            for hook in inner:
+                hook.remove()
+        for hook in outer:
+            hook.remove()
+        return seen, final
+
+    plain, plain_final = run(0.0)
+    with token_repel(pipe, seeds, 4, 0.0):
+        idle = not unet._forward_pre_hooks and "forward" not in vars(unet)
+    with token_repel(pipe, seeds[:1], 4, 30.0):
+        idle = idle and not unet._forward_pre_hooks and "forward" not in vars(unet)
+    check("TokenRepel at delta 0 or with one seed installs nothing", idle)
+    try:
+        with token_repel(pipe, seeds, 4, 90.0):
+            pass
+        refused = False
+    except ValueError:
+        refused = True
+    check("a push of 90 degrees or more is refused", refused)
+
+    _, never_final = run(30.0, lo=1.5)
+    check(
+        "TokenRepel outside its window leaves the sample bit-identical",
+        torch.equal(never_final, plain_final),
+    )
+
+    guarded, guarded_final = run(30.0)
+
+    def gap(x: torch.Tensor) -> torch.Tensor:
+        return ((x[4:] - x[2:4]) * (x[2:4] - x[:2])).sum(1)
+
+    check(
+        "the guard runs a clean conditional branch on the window steps only",
+        plain["rows"] == [4, 4, 4]
+        and guarded["rows"] == [6, 6, 4]
+        and [o.shape[0] for o in guarded["out"]] == [4, 4, 4],
+        f"{guarded['rows']}",
+    )
+    check(
+        "the push reaches the pushed rows only; uncond and clean cond match plain",
+        torch.allclose(guarded["attn"][0][:4], plain["attn"][0], atol=1e-5)
+        and not torch.allclose(guarded["attn"][0][4:], plain["attn"][0][2:], atol=1e-3)
+        and torch.allclose(guarded["out"][0][:2], plain["out"][0][:2], atol=1e-5)
+        and not torch.allclose(guarded["out"][0][2:], plain["out"][0][2:], atol=1e-4),
+    )
+    raw_gap = torch.stack([gap(x) for x in guarded["raw"][:2]])
+    fixed_gap = torch.stack([gap(x) for x in guarded["fixed"][:2]])
+    check(
+        "after a preserved block no pushed position points against the guidance",
+        bool((raw_gap < 0).any()) and fixed_gap.min().item() > -1e-4,
+        f"raw min {raw_gap.min():.2e}, fixed min {fixed_gap.min():.2e}",
+    )
+
+    unguarded, unguarded_final = run(30.0, preserve=False)
+    check(
+        "without the guard the batch stays 2B and only the conditional half is pushed",
+        unguarded["rows"] == [4, 4, 4]
+        and torch.allclose(unguarded["attn"][0][:2], plain["attn"][0][:2], atol=1e-5)
+        and not torch.allclose(
+            unguarded["attn"][0][2:], plain["attn"][0][2:], atol=1e-3
+        )
+        and not torch.allclose(guarded_final, plain_final)
+        and not torch.allclose(unguarded_final, guarded_final),
+    )
+    check(
+        "TokenRepel removes every hook and the forward wrapper on exit",
+        not unet._forward_pre_hooks
+        and "forward" not in vars(unet)
+        and all(not m._forward_hooks for m in unet.modules()),
+    )
+
+
 def test_probe():
     from .probe import (
         _cond_half,
@@ -3143,6 +3412,7 @@ def main() -> int:
     test_cond_noise()
     test_particle_guidance()
     test_rediverse_tf()
+    test_token_repel()
     test_eval_metrics()
     test_paired_deltas()
     test_space_metrics()

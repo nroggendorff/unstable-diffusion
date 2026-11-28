@@ -421,6 +421,171 @@ def rediverse_tf(
             hook.remove()
 
 
+TR_THETA = 45.0
+TR_LO = 0.9
+TR_PARALLEL = 0.99
+TR_SEARCH = 1 << 26
+TR_SALT = 0x7E9E1
+
+
+def nearest_other(
+    unit: torch.Tensor, owner: torch.Tensor, dtype, budget: int = TR_SEARCH
+) -> torch.Tensor:
+    total = unit.shape[0]
+    keys = unit.to(dtype)
+    rows = max(1, budget // total)
+    nearest = torch.empty(total, dtype=torch.long, device=unit.device)
+    for start in range(0, total, rows):
+        stop = min(start + rows, total)
+        similarity = keys[start:stop] @ keys.T
+        similarity.masked_fill_(owner[start:stop, None] == owner[None, :], -math.inf)
+        nearest[start:stop] = similarity.argmax(-1)
+    return nearest
+
+
+def token_push(
+    tokens: torch.Tensor,
+    delta: float,
+    theta: float = TR_THETA,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    batch, count, dim = tokens.shape
+    if batch < 2 or delta <= 0.0:
+        return tokens
+
+    flat = tokens.reshape(batch * count, dim).float()
+    unit = F.normalize(flat, dim=-1)
+    owner = torch.arange(batch, device=tokens.device).repeat_interleave(count)
+    nearest = nearest_other(unit, owner, tokens.dtype)
+    ref = unit[nearest]
+    cos = (unit * ref).sum(-1, keepdim=True)
+    away = F.normalize(cos * unit - ref, dim=-1)
+
+    parallel = (cos.squeeze(-1) > TR_PARALLEL).nonzero().squeeze(-1)
+    if parallel.numel():
+        pair = torch.minimum(parallel, nearest[parallel])
+        keys, slot = torch.unique(pair, return_inverse=True)
+        draw = torch.randn(len(keys), dim, generator=generator, device=unit.device)[
+            slot
+        ]
+        draw = torch.where((parallel == pair)[:, None], draw, -draw)
+        here = unit[parallel]
+        away[parallel] = F.normalize(
+            draw - (draw * here).sum(-1, keepdim=True) * here, dim=-1
+        )
+
+    moved = unit + math.tan(math.radians(delta)) * away
+    past = (moved * ref).sum(-1, keepdim=True) < 0
+    moved = torch.where(past, unit - cos * ref, moved)
+    pushed = F.normalize(moved, dim=-1) * flat.norm(dim=-1, keepdim=True)
+    eligible = cos > math.cos(math.radians(theta))
+    return torch.where(eligible, pushed, flat).view(tokens.shape).to(tokens.dtype)
+
+
+def density_correct(rows: torch.Tensor, batch: int) -> torch.Tensor:
+    uncond = rows[:batch].float()
+    clean = rows[batch : 2 * batch].float()
+    shift = rows[2 * batch :].float() - clean
+    toward = F.normalize(clean - uncond, dim=1)
+    along = (shift * toward).sum(1, keepdim=True)
+    shift = torch.where(along < 0, shift - along * toward, shift)
+    return torch.cat([rows[: 2 * batch], (clean + shift).to(rows.dtype)])
+
+
+@contextlib.contextmanager
+def token_repel(
+    pipe,
+    seeds: list[int],
+    num_inference_steps: int,
+    delta: float,
+    theta: float = TR_THETA,
+    lo: float = TR_LO,
+    preserve: bool = False,
+):
+    batch = len(seeds)
+    if delta <= 0.0 or batch < 2:
+        yield
+        return
+    if delta >= 90.0:
+        raise ValueError(f"token repel delta must be under 90 degrees, not {delta}")
+
+    unet = pipe.unet
+    state = {"step": -1}
+    generator = torch.Generator(device=unet.device).manual_seed(TR_SALT ^ seeds[0])
+
+    def on() -> bool:
+        return progress(state["step"], num_inference_steps) >= lo
+
+    def push(_module, _args, output):  # noqa: ARG001
+        if not on():
+            return None
+        if output.shape[0] != (3 if preserve else 2) * batch:
+            raise ValueError(f"attn1 saw batch {output.shape[0]} for {batch} seeds")
+        return torch.cat(
+            [output[:-batch], token_push(output[-batch:], delta, theta, generator)]
+        )
+
+    def correct(_module, _args, output):  # noqa: ARG001
+        if not on():
+            return None
+        if isinstance(output, tuple):
+            return (density_correct(output[0], batch), *output[1:])
+        return density_correct(output, batch)
+
+    hooks = [_count_unet_calls(unet, state)]
+    hooks += [
+        module.register_forward_hook(push)
+        for name, module in unet.named_modules()
+        if name.endswith(".attn1")
+    ]
+
+    had_forward = "forward" in vars(unet)
+    original = unet.forward
+    if preserve:
+        hooks += [
+            block.register_forward_hook(correct)
+            for block in [*unet.down_blocks, unet.mid_block]
+        ]
+
+        def widen(x: torch.Tensor) -> torch.Tensor:
+            return torch.cat([x, x[batch:]])
+
+        def narrow(x: torch.Tensor) -> torch.Tensor:
+            return torch.cat([x[:batch], x[2 * batch :]])
+
+        def forward(sample, timestep, *args, **kwargs):
+            if not on():
+                return original(sample, timestep, *args, **kwargs)
+            if sample.shape[0] != 2 * batch:
+                raise ValueError(f"unet saw batch {sample.shape[0]}, not 2 x {batch}")
+            if args:
+                args = (widen(args[0]), *args[1:])
+            else:
+                kwargs["encoder_hidden_states"] = widen(kwargs["encoder_hidden_states"])
+            if kwargs.get("added_cond_kwargs"):
+                kwargs["added_cond_kwargs"] = {
+                    k: widen(v) for k, v in kwargs["added_cond_kwargs"].items()
+                }
+            if torch.is_tensor(timestep) and timestep.ndim and len(timestep) > 1:
+                timestep = widen(timestep)
+            out = original(widen(sample), timestep, *args, **kwargs)
+            if isinstance(out, tuple):
+                return (narrow(out[0]), *out[1:])
+            return type(out)(sample=narrow(out.sample))
+
+        unet.forward = forward
+
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
+        if had_forward:
+            unet.forward = original
+        elif "forward" in vars(unet):
+            del unet.forward
+
+
 def anchor_generate(
     pipe,
     positive: torch.Tensor,
@@ -448,6 +613,10 @@ def anchor_generate(
     pg_lo: float = PG_LO,
     pg_hi: float = PG_HI,
     pg_space: str = "latent",
+    tr_delta: float = 0.0,
+    tr_theta: float = TR_THETA,
+    tr_lo: float = TR_LO,
+    tr_preserve: bool = False,
 ):
     batch = len(seeds)
     last_step = num_inference_steps - 1
@@ -524,6 +693,9 @@ def anchor_generate(
             lie_about_noise(pipe, offset, gamma),
             particle_guidance(
                 pipe, num_inference_steps, pg_strength, pg_lo, pg_hi, pg_space
+            ),
+            token_repel(
+                pipe, seeds, num_inference_steps, tr_delta, tr_theta, tr_lo, tr_preserve
             ),
         ):
             result = pipe(

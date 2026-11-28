@@ -25,6 +25,8 @@ from .sampler import (
     TF_DIRECTIONS,
     TF_SAMPLES,
     TF_SEED_OFFSET,
+    TR_LO,
+    TR_THETA,
     anchor_generate,
     rediverse_tf,
     tf_estimate,
@@ -121,6 +123,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tf_band", type=float, default=TF_BAND)
     parser.add_argument("--tf_directions", type=int, default=TF_DIRECTIONS)
     parser.add_argument("--tf_samples", type=int, default=TF_SAMPLES)
+    parser.add_argument("--tr_delta", type=float, default=0.0)
+    parser.add_argument("--tr_theta", type=float, default=TR_THETA)
+    parser.add_argument("--tr_lo", type=float, default=TR_LO)
+    parser.add_argument("--tr_preserve", type=int, default=0)
     parser.add_argument("--prompt_limit", type=int, default=0)
     parser.add_argument("--no_contact_sheets", action="store_true")
     parser.add_argument(
@@ -348,7 +354,16 @@ _UNPAIRED_ARGS = (
     "no_contact_sheets",
     "prompt_limit",
 )
-_LORA_ONLY_ARGS = ("tf_steps", "tf_band", "tf_directions", "tf_samples")
+_LORA_ONLY_ARGS = (
+    "tf_steps",
+    "tf_band",
+    "tf_directions",
+    "tf_samples",
+    "tr_delta",
+    "tr_theta",
+    "tr_lo",
+    "tr_preserve",
+)
 _BASE_FREE_ARGS = _UNPAIRED_ARGS + ("base_from", "strength") + _LORA_ONLY_ARGS
 
 
@@ -545,6 +560,12 @@ def main():
     )
 
     black = {"basin": 0, "lora": 0, "base": 0}
+    repel = dict(
+        tr_delta=args.tr_delta,
+        tr_theta=args.tr_theta,
+        tr_lo=args.tr_lo,
+        tr_preserve=bool(args.tr_preserve),
+    )
 
     tf_steps = [int(s) for s in args.tf_steps.split(",") if s.strip()]
     if tf_steps and (
@@ -679,6 +700,7 @@ def main():
                     seeds=seed_list[index],
                     use_lora=use_lora,
                     **sampling,
+                    **(repel if use_lora else {}),
                 )
             del directions
 
