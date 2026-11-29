@@ -39,6 +39,32 @@ SEGMENT_TIMESTEP_RANGES = {
 SINGLE_ADAPTER = "all"
 SINGLE_ADAPTER_RANGE = (1, 999)
 
+RECOMPILE_LIMIT = 256
+ACCUMULATED_RECOMPILE_LIMIT = 4096
+
+
+def compile_blocks(unet) -> int:
+    from diffusers.models.attention import BasicTransformerBlock
+    from diffusers.models.resnet import ResnetBlock2D
+
+    dynamo = torch._dynamo.config
+    # pyrefly: ignore [bad-assignment]
+    dynamo.skip_nnmodule_hook_guards = False
+    # pyrefly: ignore [bad-assignment]
+    dynamo.recompile_limit = max(dynamo.recompile_limit, RECOMPILE_LIMIT)
+    # pyrefly: ignore [bad-assignment]
+    dynamo.accumulated_recompile_limit = max(
+        dynamo.accumulated_recompile_limit, ACCUMULATED_RECOMPILE_LIMIT
+    )
+    blocks = [
+        module
+        for module in unet.modules()
+        if isinstance(module, (BasicTransformerBlock, ResnetBlock2D))
+    ]
+    for block in blocks:
+        block.compile(dynamic=None)
+    return len(blocks)
+
 
 def get_lora_config(
     rank: int = LORA_RANK, alpha: int = LORA_ALPHA, targets: str = "all"

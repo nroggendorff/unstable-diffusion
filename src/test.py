@@ -22,8 +22,12 @@ from .cache import (
 )
 from .chain import (
     AdapterSwitch,
+    ChainGuide,
+    ChainRepel,
     Teacher,
+    _unet_eps,
     active_adapters,
+    install_repel,
     normalize_grad,
     rollout_chain,
     sample_grad_window,
@@ -84,11 +88,16 @@ from .inference import make_two_row_grid
 from .io import load_lora, save_lora
 from .loss import compute_diffusion_loss, min_snr_weight
 from .rl import (
+    APP_DEFAULTS,
+    SPACE_DEFAULTS,
+    PRESETS,
     adapter_exposure,
     clip_by_exposure,
     composed_prompt,
     decode_pixels,
+    draw_settings,
     floor_penalty,
+    random_settings,
     scaled_bucket,
 )
 from .sampler import (
@@ -111,6 +120,8 @@ from .sampler import (
     lied_timestep,
     nearest_other,
     particle_guidance,
+    pg_embedder,
+    pg_eps,
     pg_grid,
     prior_deviation,
     prior_latents,
@@ -2597,6 +2608,395 @@ def test_chain_teacher():
     )
 
 
+class _RecordingUNet(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
+        self.embeds: list = []
+
+    def forward(
+        self,
+        sample,
+        t,  # noqa: ARG002
+        encoder_hidden_states: torch.Tensor,
+        **kwargs,  # noqa: ARG002
+    ):
+        self.embeds.append(encoder_hidden_states.detach().clone())
+        return SimpleNamespace(sample=self.conv(sample.float()))
+
+
+class _FloatUNet(torch.nn.Module):
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def forward(
+        self,
+        sample,
+        t,
+        encoder_hidden_states: torch.Tensor,
+        encoder_attention_mask=None,  # noqa: ARG002
+        added_cond_kwargs=None,
+    ):
+        added = {k: v.float() for k, v in (added_cond_kwargs or {}).items()}
+        return self.inner(
+            sample.float(),
+            t,
+            encoder_hidden_states=encoder_hidden_states.float(),
+            added_cond_kwargs=added,
+        )
+
+
+def _idle_pipe(unet):
+    return SimpleNamespace(
+        unet=unet,
+        enable_lora=lambda: None,
+        disable_lora=lambda: None,
+        set_adapters=lambda *args, **kwargs: None,  # noqa: ARG005
+    )
+
+
+def test_chain_app_knobs():
+    print("\n--- chain: the app's prompt noise, repulsion and TokenRepel ---")
+    steps = NUM_INFERENCE_STEPS
+    sigmas = torch.linspace(10.0, 0.0, steps + 1)
+    timesteps = torch.linspace(958.0, 1.0, steps)
+    generator = torch.Generator().manual_seed(11)
+    embeds = torch.randn(2, 5, 16, generator=generator)
+    pooled = torch.randn(2, 12, generator=generator)
+    anchor = torch.randn(2, 5, 16, generator=generator)
+    latents = torch.randn(2, 4, 16, 16, generator=generator)
+
+    def anchor_at(index):  # noqa: ARG001
+        return anchor, pooled
+
+    def guidance(index):  # noqa: ARG001
+        return 5.0
+
+    def chain(unet, window=frozenset(), **kwargs):
+        pipe = kwargs.pop("pipe", None) or _idle_pipe(unet)
+        return rollout_chain(
+            pipe,
+            10.05,
+            sigmas,
+            timesteps,
+            latents,
+            embeds,
+            pooled,
+            torch.zeros(4, 6),
+            anchor_at,
+            guidance,
+            1.0,
+            True,
+            set(window),
+            0.0,
+            **kwargs,
+        )
+
+    positive_at = cond_noise_plan(embeds, pooled, [3, 5], steps, 0.5, COND_LO, COND_HI)
+    torch.manual_seed(0)
+    recorder = _RecordingUNet()
+    teacher = Teacher(ALL_SEGMENTS, False, anchor_at, guidance)
+    window = {1, 2}
+    chain(recorder, window, positive_at=positive_at, teacher=teacher)
+    order = [
+        i for index in range(steps) for i in [index] * (2 if index in window else 1)
+    ]
+    check(
+        "with prompt noise every UNet call, teacher included, sees its step's positive",
+        len(recorder.embeds) == len(order)
+        and all(
+            torch.equal(seen[2:], positive_at(index)[0])
+            and torch.equal(seen[:2], anchor)
+            for seen, index in zip(recorder.embeds, order)
+        )
+        and not torch.equal(positive_at(0)[0], embeds)
+        and torch.equal(positive_at(steps - 1)[0], embeds),
+    )
+    torch.manual_seed(0)
+    plain = chain(_RecordingUNet())
+    torch.manual_seed(0)
+    constant = chain(
+        _RecordingUNet(),
+        positive_at=lambda index: (embeds, pooled),  # noqa: ARG005
+    )
+    check(
+        "a constant positive_at reproduces the plain chain bit for bit",
+        torch.equal(plain, constant),
+    )
+
+    strength = 0.5
+    guide = ChainGuide(strength, "latent", pg_embedder("latent", None))
+    sigma_values = sigmas[:steps].tolist()
+    deltas = (sigmas[1:] - sigmas[:-1]).tolist()
+
+    def by_hand(with_guide):
+        torch.manual_seed(0)
+        pipe = _blend_pipe(_BlendUNet())
+        x = latents.float() * 10.05
+        for index in range(steps):
+            weights = [0.0] * 3 if index == steps - 1 else adapter_weights(index, 1.0)
+            eps = _unet_eps(
+                pipe,
+                x,
+                timesteps[index],
+                torch.cat([anchor, embeds]),
+                torch.cat([pooled, pooled]),
+                torch.zeros(4, 6),
+                sigma_values[index],
+                5.0,
+                weights,
+                True,
+                False,
+            )
+            weight = early_weight(index, steps, PG_LO, PG_HI)
+            if with_guide and weight > 0.0:
+                eps = pg_eps(eps, x, sigma_values[index], strength, weight, "latent")
+            x = x + eps * deltas[index]
+        return x
+
+    def blend_chain(**kwargs):
+        torch.manual_seed(0)
+        unet = _BlendUNet()
+        return chain(unet, pipe=_blend_pipe(unet), **kwargs), unet
+
+    guided, _ = blend_chain(guide=guide)
+    unguided, _ = blend_chain()
+    off, _ = blend_chain(guide=ChainGuide(0.0, "latent", pg_embedder("latent", None)))
+    reference = by_hand(True).detach()
+    check(
+        "chain repulsion applies sampler.pg_eps on exactly the early_weight steps",
+        torch.allclose(guided, reference, atol=1e-5)
+        and torch.allclose(unguided, by_hand(False).detach(), atol=1e-5)
+        and not torch.allclose(guided, unguided, atol=1e-3),
+        f"gap {float((guided - reference).abs().max()):.2e}",
+    )
+    check("repulsion at strength 0 is the plain chain", torch.equal(off, unguided))
+    out, unet = blend_chain(window={3, 4}, guide=guide)
+    out.pow(2).mean().backward()
+    early = unet.lora["early"].grad
+    check(
+        "a grad window on repelled steps still reaches the adapter",
+        early is not None
+        and bool(torch.isfinite(early).all())
+        and early.abs().sum() > 0,
+    )
+
+    tiny = _tiny_sdxl_unet()
+    attn_name = next(n for n, _ in tiny.named_modules() if n.endswith(".attn1"))
+    attn = tiny.get_submodule(attn_name)
+    with ChainRepel(tiny, 2, 7, 4, 0.0), ChainRepel(tiny, 1, 7, 4, 30.0):
+        idle = all(not m._forward_hooks for m in tiny.modules())
+    check("chain TokenRepel at delta 0 or one seed installs nothing", idle)
+    try:
+        ChainRepel(tiny, 2, 7, 4, 90.0)
+        refused = False
+    except ValueError:
+        refused = True
+    check("a chain push of 90 degrees or more is refused", refused)
+
+    width = attn.to_q.in_features
+    hidden = torch.randn(4, 64, width, generator=generator)
+    hidden[3] = hidden[2]
+    base = attn.forward(hidden)
+    with ChainRepel(tiny, 2, 7, 4, 30.0, 80.0, 0.5) as repel:
+        repel.at(0)
+        first, again = attn(hidden), attn(hidden)
+        repel.at(1)
+        later = attn(hidden)
+        repel.at(2)
+        outside = attn(hidden)
+        repel.at(0)
+        leaf = hidden.clone().requires_grad_(True)
+        cotangent = torch.randn(4, 64, width, generator=generator)
+        (attn(leaf) * cotangent).sum().backward()
+        hooked_grad = leaf.grad
+    seeded = torch.Generator().manual_seed(repel.layer_seed(0, 0))
+    expected = torch.cat([base[:2], token_push(base[2:], 30.0, 80.0, seeded)])
+    leaf = hidden.clone().requires_grad_(True)
+    (attn.forward(leaf) * cotangent).sum().backward()
+    check(
+        "chain TokenRepel pushes the conditional rows by token_push with a per-step seed",
+        torch.equal(first, expected)
+        and torch.equal(first, again)
+        and not torch.equal(first[2:], later[2:])
+        and torch.equal(first[:2], base[:2]),
+    )
+    check(
+        "outside the window the attention output is untouched",
+        torch.equal(outside, base),
+    )
+    check(
+        "the push is straight-through: the gradient equals the unpushed one",
+        hooked_grad is not None
+        and leaf.grad is not None
+        and torch.allclose(hooked_grad, leaf.grad, atol=1e-6),
+    )
+    with ChainRepel(tiny, 2, 9, 4, 30.0, 80.0, 0.5) as second:
+        second.at(0)
+        try:
+            with ChainRepel(tiny, 2, 9, 4, 30.0):
+                pass
+            nested = False
+        except RuntimeError:
+            nested = True
+        pushed_again = attn(hidden)
+    check(
+        "the hooks are installed once, persist inert after exit, and refuse a second repel",
+        len(attn._forward_hooks) == 1
+        and install_repel(tiny).current is None
+        and torch.equal(attn(hidden), base)
+        and not torch.equal(pushed_again, base)
+        and nested,
+    )
+
+    tiny.requires_grad_(True)
+    wrapped = _FloatUNet(tiny)
+    twin_latents = latents[:1].repeat(2, 1, 1, 1)
+    twin_embeds = embeds[:1].repeat(2, 1, 1)
+    twin_pooled = torch.randn(1, 8, generator=generator).repeat(2, 1)
+    time_ids = torch.tensor([[16.0, 16.0, 0.0, 0.0, 16.0, 16.0]]).repeat(4, 1)
+    short_sigmas = torch.linspace(10.0, 0.0, 5)
+    short_steps = torch.linspace(900.0, 100.0, 4)
+
+    def tiny_chain(repel):
+        return rollout_chain(
+            _idle_pipe(wrapped),
+            10.05,
+            short_sigmas,
+            short_steps,
+            twin_latents,
+            twin_embeds,
+            twin_pooled,
+            time_ids,
+            lambda index: (twin_embeds * 0.5, twin_pooled * 0.0),  # noqa: ARG005
+            lambda index: 3.0,  # noqa: ARG005
+            1.0,
+            True,
+            {0, 1},
+            0.0,
+            repel=repel,
+        )
+
+    def tiny_grads(checkpointed, backward_inside=True, delta=30.0):
+        tiny.zero_grad(set_to_none=True)
+        original = torch.utils.checkpoint.checkpoint
+        if not checkpointed:
+            # pyrefly: ignore [bad-assignment]
+            torch.utils.checkpoint.checkpoint = lambda fn, *a, **k: fn(  # noqa: ARG005
+                *a
+            )
+        try:
+            with ChainRepel(wrapped, 2, 7, 4, delta, 80.0, 0.5) as repel:
+                out = tiny_chain(repel)
+                if backward_inside:
+                    out.pow(2).mean().backward()
+            if not backward_inside:
+                out.pow(2).mean().backward()
+        finally:
+            torch.utils.checkpoint.checkpoint = original
+        weight = tiny.conv_in.weight.grad
+        assert weight is not None
+        return out.detach(), weight.clone()
+
+    eager_out, eager_grad = tiny_grads(False)
+    ckpt_out, ckpt_grad = tiny_grads(True)
+    try:
+        _, stale_grad = tiny_grads(True, backward_inside=False)
+        stale = not torch.allclose(stale_grad, ckpt_grad, rtol=1e-3)
+        stale_detail = f"gap {float((stale_grad - ckpt_grad).abs().max()):.2e}"
+    except torch.utils.checkpoint.CheckpointError as error:
+        stale, stale_detail = True, f"checkpoint refused: {str(error)[:60]}"
+    calm_out, _ = tiny_grads(True, delta=0.0)
+    check(
+        "the backward recompute replays the push, twins' random tangents included",
+        torch.equal(eager_out, ckpt_out)
+        and torch.allclose(eager_grad, ckpt_grad, rtol=1e-5, atol=1e-8)
+        and not torch.allclose(ckpt_out, calm_out, atol=1e-4),
+        f"grad gap {float((eager_grad - ckpt_grad).abs().max()):.2e}",
+    )
+    check(
+        "hooks removed before backward would recompute a different chain",
+        stale,
+        stale_detail,
+    )
+    tiny.requires_grad_(False)
+
+    a, b = random.Random(5), random.Random(5)
+    same = True
+    for _ in range(200):
+        new = draw_settings(a, 0.5)
+        old = dict(b.choice(PRESETS)) if b.random() < 0.5 else random_settings(b)
+        same = same and {k: new[k] for k in old} == old
+        same = same and all(new[k] == v for k, v in APP_DEFAULTS.items())
+    check("the default RL settings stream is unchanged, with the app knobs off", same)
+
+    rng = random.Random(0)
+    near_draws = [draw_settings(rng, 0.0, "space") for _ in range(4000)]
+
+    def near_mean(key):
+        return sum(float(d[key]) for d in near_draws) / len(near_draws)
+
+    check(
+        "space settings carry every knob and centre on the Space defaults",
+        all(set(d) == set(SPACE_DEFAULTS) for d in near_draws)
+        and all(
+            abs(near_mean(k) - SPACE_DEFAULTS[k]) < 0.05 * max(1.0, SPACE_DEFAULTS[k])
+            for k in (
+                "guidance",
+                "alpha",
+                "sigma",
+                "cutover",
+                "sigma_cutover",
+                "strength",
+                "latent_lf",
+                "offset",
+                "gamma",
+            )
+        )
+        and abs(near_mean("tr_delta") - 10.0) < 0.5
+        and all(
+            4.0 <= d["tr_delta"] <= 18.0 and 2.5 <= d["guidance"] <= 5.5
+            for d in near_draws
+        )
+        and 0.8 < near_mean("negative") < 0.9
+        and 0.75 < sum(d["cond_sigma"] == 0.0 for d in near_draws) / 4000 < 0.85,
+    )
+
+    rng = random.Random(0)
+    drawn = [draw_settings(rng, 0.0, "app") for _ in range(4000)]
+    keys = set(PRESETS[0]) | set(APP_DEFAULTS)
+
+    def share(test):
+        return sum(1 for s in drawn if test(s)) / len(drawn)
+
+    check(
+        "app settings carry every knob, inside the app's own slider ranges",
+        all(set(s) == keys for s in drawn)
+        and all(
+            1.0 <= s["guidance"] <= 15.0 and 0.0 <= s["alpha"] <= 0.5 for s in drawn
+        )
+        and all(
+            0.0 <= s["strength"] <= 1.5 and 0.0 <= s["latent_lf"] <= 2.0 for s in drawn
+        )
+        and all(
+            0.0 <= s["cond_sigma"] <= 0.5 and 0.0 <= s["tr_delta"] <= 30.0
+            for s in drawn
+        )
+        and all(s["pg_space"] in PG_SPACES and s["pg_strength"] <= 1.0 for s in drawn),
+    )
+    check(
+        "each optional knob is off on part of the draws and on for the rest",
+        0.45 < share(lambda s: s["cond_sigma"] == 0.0) < 0.55
+        and 0.2 < share(lambda s: s["tr_delta"] == 0.0) < 0.3
+        and 0.2 < share(lambda s: s["pg_strength"] == 0.0) < 0.3
+        and 0.45 < share(lambda s: s["negative"]) < 0.55
+        and 0.55 < share(lambda s: s["pg_space"] == "semantic") < 0.65,
+        f"prompt noise off {share(lambda s: s['cond_sigma'] == 0.0):.2f}, "
+        f"TokenRepel off {share(lambda s: s['tr_delta'] == 0.0):.2f}",
+    )
+
+
 def test_grad_window_coverage():
     print("\n--- RL: grad windows cover every trainable step equally ---")
     trainable, window, draws = NUM_INFERENCE_STEPS - 1, 10, 40000
@@ -3429,6 +3829,7 @@ def main() -> int:
     test_chain_window()
     test_chain_blend_weights()
     test_chain_teacher()
+    test_chain_app_knobs()
     test_grad_window_coverage()
     test_sampling_chunk_mask()
     test_clip_by_exposure()

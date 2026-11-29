@@ -1,8 +1,10 @@
 import argparse
+import contextlib
 import functools
 import json
 import os
 import random
+import time
 
 import torch
 import torch.nn.functional as F
@@ -11,6 +13,9 @@ from diffusers import EulerDiscreteScheduler
 from tqdm import tqdm
 
 from .chain import (
+    ChainGuide,
+    ChainRepel,
+    install_repel,
     lora_parameters,
     Teacher,
     rollout_chain,
@@ -25,15 +30,20 @@ from .model import (
     DEVICE,
     LORA_RANK,
     NUM_INFERENCE_STEPS,
+    compile_blocks,
     get_lora_config,
     load_pipeline,
 )
 from .sampler import (
     ALL_SEGMENTS,
+    COND_HI,
+    COND_LO,
     NEGATIVE_PROMPT,
     adapter_weights,
     anchor_plan,
+    cond_noise_plan,
     lied_timestep,
+    pg_embedder,
     prior_latents,
 )
 from .scorer import ImageScorer
@@ -156,10 +166,94 @@ def random_settings(rng: random.Random) -> dict:
     )
 
 
-def draw_settings(rng: random.Random, preset_prob: float) -> dict:
+APP_DEFAULTS = dict(
+    cond_sigma=0.0,
+    pg_strength=0.0,
+    pg_space="latent",
+    tr_delta=0.0,
+    negative=False,
+)
+
+
+def app_settings(rng: random.Random) -> dict:
+    semantic = rng.random() < 0.6
+    pg_max = 1.0 if semantic else 0.5
+    return dict(
+        guidance=rng.uniform(3.0, 8.0),
+        alpha=rng.uniform(0.0, 0.5),
+        sigma=rng.uniform(0.0, 0.4),
+        cutover=rng.uniform(0.3, 0.85),
+        sigma_cutover=rng.uniform(0.65, 0.9),
+        strength=rng.uniform(0.6, 1.3),
+        latent_lf=rng.uniform(0.6, 1.4),
+        offset=0.0 if rng.random() < 0.5 else rng.uniform(-0.1, 0.1),
+        gamma=1.0 if rng.random() < 0.5 else rng.uniform(0.7, 1.5),
+        cond_sigma=0.0 if rng.random() < 0.5 else rng.uniform(0.0, 0.5),
+        pg_strength=0.0 if rng.random() < 0.25 else rng.uniform(0.0, pg_max),
+        pg_space="semantic" if semantic else "latent",
+        tr_delta=0.0 if rng.random() < 0.25 else rng.uniform(0.0, 30.0),
+        negative=rng.random() < 0.5,
+    )
+
+
+SPACE_DEFAULTS = dict(
+    guidance=3.5,
+    alpha=0.4,
+    sigma=0.2,
+    cutover=0.4,
+    sigma_cutover=0.8,
+    strength=1.0,
+    latent_lf=1.0,
+    offset=0.0,
+    gamma=1.0,
+    cond_sigma=0.0,
+    pg_strength=0.5,
+    pg_space="semantic",
+    tr_delta=10.0,
+    negative=True,
+)
+
+
+def near(rng: random.Random, centre: float, sd: float, lo: float, hi: float) -> float:
+    for _ in range(64):
+        value = rng.gauss(centre, sd)
+        if lo <= value <= hi:
+            return value
+    return min(max(centre, lo), hi)
+
+
+def space_settings(rng: random.Random) -> dict:
+    semantic = rng.random() < 0.85
+    return dict(
+        guidance=near(rng, 3.5, 0.6, 2.5, 5.5),
+        alpha=near(rng, 0.4, 0.06, 0.25, 0.5),
+        sigma=near(rng, 0.2, 0.06, 0.05, 0.35),
+        cutover=near(rng, 0.4, 0.06, 0.3, 0.55),
+        sigma_cutover=near(rng, 0.8, 0.04, 0.7, 0.9),
+        strength=near(rng, 1.0, 0.1, 0.75, 1.25),
+        latent_lf=near(rng, 1.0, 0.1, 0.75, 1.25),
+        offset=0.0 if rng.random() < 0.8 else near(rng, 0.0, 0.03, -0.08, 0.08),
+        gamma=1.0 if rng.random() < 0.8 else near(rng, 1.0, 0.08, 0.85, 1.2),
+        cond_sigma=0.0 if rng.random() < 0.8 else near(rng, 0.0, 0.1, 0.0, 0.3),
+        pg_strength=(
+            near(rng, 0.5, 0.12, 0.2, 0.8)
+            if semantic
+            else near(rng, 0.2, 0.08, 0.05, 0.35)
+        ),
+        pg_space="semantic" if semantic else "latent",
+        tr_delta=near(rng, 10.0, 3.0, 4.0, 18.0),
+        negative=rng.random() < 0.85,
+    )
+
+
+def draw_settings(rng: random.Random, preset_prob: float, mode: str = "rl") -> dict:
     if rng.random() < preset_prob:
-        return dict(rng.choice(PRESETS))
-    return random_settings(rng)
+        return {**APP_DEFAULTS, **rng.choice(PRESETS)}
+    if mode == "app":
+        return app_settings(rng)
+    if mode == "space":
+        return space_settings(rng)
+    return {**APP_DEFAULTS, **random_settings(rng)}
 
 
 def composed_prompt(rng: random.Random) -> str:
@@ -207,6 +301,9 @@ def adapter_exposure(grad_steps: set, strength: float, steps: int) -> list[float
     return totals
 
 
+RESUME_SEED_STRIDE = 7919
+
+
 def parse_steps(text: str) -> set[int]:
     return {int(part) for part in text.split(",") if part.strip()}
 
@@ -245,6 +342,8 @@ def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter_path", type=str, default=ADAPTER_BASE_PATH)
     parser.add_argument("--fresh", type=int, default=0)
+    parser.add_argument("--resume_dir", type=str, default="")
+    parser.add_argument("--resume_step", type=int, default=0)
     parser.add_argument("--lora_rank", type=int, default=LORA_RANK)
     parser.add_argument("--output_dir", type=str, default=default_output_dir())
     parser.add_argument("--steps", type=int, default=400)
@@ -257,6 +356,10 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--preset_prob", type=float, default=0.5)
+    parser.add_argument("--settings", choices=["rl", "app", "space"], default="rl")
+    parser.add_argument("--candidates", type=int, default=1)
+    parser.add_argument("--compile", type=int, default=0)
+    parser.add_argument("--encoders_cpu", type=int, default=0)
     parser.add_argument("--dataset_prompt_prob", type=float, default=0.5)
     parser.add_argument("--caption_subset_prob", type=float, default=0.5)
     parser.add_argument("--caption_subset_min", type=float, default=0.15)
@@ -280,15 +383,32 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--unet_checkpoint", type=int, default=1)
     parser.add_argument("--save_every", type=int, default=50)
     parser.add_argument("--save_steps", type=str, default="")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if bool(args.resume_dir) != bool(args.resume_step):
+        parser.error("--resume_dir and --resume_step go together")
+    if args.resume_dir and args.fresh:
+        parser.error(
+            "--resume_dir needs --adapter_path as the tether reference, not --fresh"
+        )
+    if not 0 <= args.resume_step < args.steps:
+        parser.error("--resume_step must be below --steps")
+    if args.candidates < 1 or args.batch % args.candidates:
+        parser.error("--candidates must divide --batch")
+    if args.settings != "rl" and args.candidates != args.batch:
+        parser.error(
+            "the app's repulsion knobs act on the whole batch, so --settings app "
+            "needs --candidates equal to --batch"
+        )
+    return args
 
 
 class QualityRL:
     def __init__(self, args: argparse.Namespace):
         self.args = args
-        self.rng = random.Random(args.seed)
+        stream_seed = args.seed + RESUME_SEED_STRIDE * args.resume_step
+        self.rng = random.Random(stream_seed)
         self.captions = caption_stream(
-            args.seed, args.caption_subset_prob, args.caption_subset_min
+            stream_seed, args.caption_subset_prob, args.caption_subset_min
         )
 
         if args.fresh:
@@ -305,7 +425,7 @@ class QualityRL:
                 "the tether reference is the base model"
             )
         else:
-            pipe = load_pipe(args.adapter_path)
+            pipe = load_pipe(args.resume_dir or args.adapter_path)
             self.reference_adapters = REFERENCE_ADAPTERS
             if args.tether_weight > 0.0 or args.distill_weight > 0.0:
                 for segment, name in zip(ALL_SEGMENTS, REFERENCE_ADAPTERS):
@@ -336,6 +456,10 @@ class QualityRL:
         if args.unet_checkpoint:
             pipe.unet.enable_gradient_checkpointing()
             pipe.vae.enable_gradient_checkpointing()
+        if args.settings != "rl":
+            install_repel(pipe.unet)
+        if args.compile:
+            print(f"Compiled {compile_blocks(pipe.unet)} UNet blocks")
 
         scheduler = pipe.scheduler
         scheduler.set_timesteps(args.num_inference_steps, device=DEVICE)
@@ -346,20 +470,33 @@ class QualityRL:
         self.pipe = pipe
         self.encoders = [pipe.text_encoder, pipe.text_encoder_2]
         self.tokenizers = [pipe.tokenizer, pipe.tokenizer_2]
+        self.encode_device = DEVICE
+        if args.encoders_cpu:
+            for encoder in self.encoders:
+                encoder.to("cpu", torch.float32)
+            self.encode_device = "cpu"
+            torch.cuda.empty_cache()
         self.scorer = ImageScorer(args.scorer, views=args.scorer_views).to(DEVICE)
 
     def prompts(self, count: int) -> tuple[list[str], list[str]]:
         prompts, sources = [], []
-        for _ in range(count):
+        candidates = self.args.candidates
+        for _ in range(count // candidates):
             if self.rng.random() < self.args.dataset_prompt_prob:
-                prompts.append(next(self.captions))
-                sources.append("dataset")
+                prompt, source = next(self.captions), "dataset"
             else:
-                prompts.append(composed_prompt(self.rng))
-                sources.append("composed")
+                prompt, source = composed_prompt(self.rng), "composed"
+            prompts += [prompt] * candidates
+            sources += [source] * candidates
         return prompts, sources
 
-    def rollout(self, prompts: list[str], settings: dict, grad: bool):
+    def rollout(
+        self,
+        prompts: list[str],
+        settings: dict,
+        grad: bool,
+        stack: contextlib.ExitStack,
+    ):
         args = self.args
         batch = len(prompts)
         steps = self.timesteps.shape[0]
@@ -367,9 +504,17 @@ class QualityRL:
 
         positive, pooled, negative, negative_pooled, chunk_mask = (
             encode_for_sampling_masked(
-                prompts, NEGATIVE_PROMPT, self.encoders, self.tokenizers, DEVICE
+                prompts,
+                NEGATIVE_PROMPT,
+                self.encoders,
+                self.tokenizers,
+                self.encode_device,
             )
         )
+        positive, pooled = positive.to(DEVICE), pooled.to(DEVICE)
+        negative, negative_pooled = negative.to(DEVICE), negative_pooled.to(DEVICE)
+        if chunk_mask is not None:
+            chunk_mask = chunk_mask.to(DEVICE)
         jitter_seed = self.rng.randrange(1 << 30)
 
         def plan(neg, neg_pooled):
@@ -387,10 +532,12 @@ class QualityRL:
                 torch.Generator(device=DEVICE).manual_seed(jitter_seed),
             )
 
-        policy_plan = plan(
-            torch.zeros_like(negative), torch.zeros_like(negative_pooled)
-        )
         negative_plan = plan(negative, negative_pooled)
+        policy_plan = (
+            negative_plan
+            if settings["negative"]
+            else plan(torch.zeros_like(negative), torch.zeros_like(negative_pooled))
+        )
         reference_adapters = self.reference_adapters or ALL_SEGMENTS
         reference_lora = self.reference_adapters is not None
         time_ids = torch.tensor(
@@ -400,10 +547,8 @@ class QualityRL:
         )
 
         scale = self.pipe.vae_scale_factor
-        generators = [
-            torch.Generator(device=DEVICE).manual_seed(self.rng.randrange(1 << 30))
-            for _ in range(batch)
-        ]
+        seeds = [self.rng.randrange(1 << 30) for _ in range(batch)]
+        generators = [torch.Generator(device=DEVICE).manual_seed(s) for s in seeds]
         latents = prior_latents(
             (batch, 4, height // scale, width // scale),
             generators,
@@ -422,6 +567,19 @@ class QualityRL:
 
         grad_steps = (
             sample_grad_window(self.rng, steps - 1, args.grad_window) if grad else set()
+        )
+
+        positive_at = cond_noise_plan(
+            positive, pooled, seeds, steps, settings["cond_sigma"], COND_LO, COND_HI
+        )
+        guide = None
+        if settings["pg_strength"] > 0.0 and batch > 1:
+            space = settings["pg_space"]
+            guide = ChainGuide(
+                settings["pg_strength"], space, pg_embedder(space, DEVICE)
+            )
+        repel = stack.enter_context(
+            ChainRepel(self.pipe.unet, batch, seeds[0], steps, settings["tr_delta"])
         )
 
         def run(adapters, steps_with_grad, anchor, use_lora=True, teacher=None):
@@ -445,6 +603,9 @@ class QualityRL:
                 timestep_at,
                 chunk_mask,
                 teacher,
+                positive_at,
+                guide,
+                repel,
             )
 
         teacher = None
@@ -481,8 +642,9 @@ class QualityRL:
         qualities, adherences = [], []
         for _ in tqdm(range(args.calibration_steps), desc="calibrate"):
             prompts, _ = self.prompts(args.batch)
-            settings = draw_settings(self.rng, args.preset_prob)
-            generated, _, _, _, _ = self.rollout(prompts, settings, grad=False)
+            settings = draw_settings(self.rng, args.preset_prob, args.settings)
+            with contextlib.ExitStack() as stack:
+                generated, _, _, _, _ = self.rollout(prompts, settings, False, stack)
             _, quality, adherence = self.score(generated, prompts)
             qualities.append(quality.float().cpu())
             adherences.append(adherence.float().cpu())
@@ -534,53 +696,64 @@ class QualityRL:
         args = self.args
         os.makedirs(args.output_dir, exist_ok=True)
         self.log_path = os.path.join(args.output_dir, "rl_log.jsonl")
-        open(self.log_path, "w").close()
+        if not args.resume_step:
+            open(self.log_path, "w").close()
         self.log(args=vars(args))
         quality_floor, adherence_floor = self.calibrate()
         optimizer = torch.optim.AdamW(self.params, lr=args.lr)
         save_steps = parse_steps(args.save_steps)
         steps = self.timesteps.shape[0]
 
-        for step in (pbar := tqdm(range(args.steps), desc="rl")):
+        for step in (
+            pbar := tqdm(
+                range(args.resume_step, args.steps),
+                desc="rl",
+                initial=args.resume_step,
+                total=args.steps,
+            )
+        ):
             optimizer.zero_grad(set_to_none=True)
+            torch.cuda.reset_peak_memory_stats()
+            started = time.perf_counter()
 
             prompts, sources = self.prompts(args.batch)
-            settings = draw_settings(self.rng, args.preset_prob)
-            generated, reference, distill, size, grad_steps = self.rollout(
-                prompts, settings, grad=True
-            )
-            exposure = adapter_exposure(grad_steps, settings["strength"], steps)
+            settings = draw_settings(self.rng, args.preset_prob, args.settings)
+            with contextlib.ExitStack() as stack:
+                generated, reference, distill, size, grad_steps = self.rollout(
+                    prompts, settings, True, stack
+                )
+                exposure = adapter_exposure(grad_steps, settings["strength"], steps)
 
-            embeds, quality, adherence = self.score(generated, prompts)
-            penalty = floor_penalty(quality, quality_floor, args.quality_temp)
-            penalty = penalty + args.adherence_weight * floor_penalty(
-                adherence, adherence_floor, args.adherence_temp
-            )
-
-            identity = torch.ones_like(quality)
-            if reference is not None:
-                with torch.no_grad():
-                    reference_embeds = self.scorer.image_embeds(
-                        decode_pixels(self.pipe.vae, reference)
-                    )
-                identity = self.scorer.identity(embeds, reference_embeds)
-                penalty = penalty + args.tether_weight * floor_penalty(
-                    identity, args.tether_floor, args.tether_temp
+                embeds, quality, adherence = self.score(generated, prompts)
+                penalty = floor_penalty(quality, quality_floor, args.quality_temp)
+                penalty = penalty + args.adherence_weight * floor_penalty(
+                    adherence, adherence_floor, args.adherence_temp
                 )
 
-            if distill is None:
-                distill = torch.zeros_like(quality)
-            else:
-                penalty = penalty + args.distill_weight * distill
+                identity = torch.ones_like(quality)
+                if reference is not None:
+                    with torch.no_grad():
+                        reference_embeds = self.scorer.image_embeds(
+                            decode_pixels(self.pipe.vae, reference)
+                        )
+                    identity = self.scorer.identity(embeds, reference_embeds)
+                    penalty = penalty + args.tether_weight * floor_penalty(
+                        identity, args.tether_floor, args.tether_temp
+                    )
 
-            loss = penalty.mean()
-            if not torch.isfinite(loss):
-                print(f"\nstep {step}: non-finite loss, skipped")
-                self.log(step=step, skipped="non-finite loss")
-                del generated, reference, loss
-                continue
+                if distill is None:
+                    distill = torch.zeros_like(quality)
+                else:
+                    penalty = penalty + args.distill_weight * distill
 
-            loss.backward()
+                loss = penalty.mean()
+                if not torch.isfinite(loss):
+                    print(f"\nstep {step}: non-finite loss, skipped")
+                    self.log(step=step, skipped="non-finite loss")
+                    del generated, reference, loss
+                    continue
+
+                loss.backward()
             exposed = dict(zip(ALL_SEGMENTS, exposure))
             segment_grads, clipped_grads = clip_by_exposure(
                 self.groups, exposed, args.grad_clip_norm
@@ -603,6 +776,8 @@ class QualityRL:
                 resolution=list(size),
                 settings=settings,
                 sources=sources,
+                vram=torch.cuda.max_memory_allocated() / 2**30,
+                seconds=time.perf_counter() - started,
                 prompts=prompts,
             )
             if step % 10 == 0 or step + 1 == args.steps:

@@ -267,6 +267,12 @@ def _flat(coarse: torch.Tensor) -> torch.Tensor:
     return coarse.flatten(1)
 
 
+def pg_embedder(space: str, device):
+    if space not in PG_SPACES:
+        raise ValueError(f"pg space must be one of {PG_SPACES}, not {space!r}")
+    return semantic_embedder(device) if space == "semantic" else _flat
+
+
 def repulsion(x0: torch.Tensor, grid: tuple[int, int], embed=_flat) -> torch.Tensor:
     batch, _, height, width = x0.shape
     none = torch.zeros(x0.shape, dtype=torch.float32, device=x0.device)
@@ -295,6 +301,20 @@ def repulsion(x0: torch.Tensor, grid: tuple[int, int], embed=_flat) -> torch.Ten
     return field / rms
 
 
+def pg_eps(
+    eps: torch.Tensor,
+    sample: torch.Tensor,
+    sigma: float,
+    strength: float,
+    weight: float,
+    space: str,
+    embed=_flat,
+) -> torch.Tensor:
+    x0 = sample.float() - sigma * eps.float()
+    grid = pg_grid(x0.shape[-2], x0.shape[-1], space)
+    return eps.float() - (strength * weight / sigma) * repulsion(x0, grid, embed)
+
+
 def _epsilon_euler(scheduler) -> bool:
     prediction = getattr(getattr(scheduler, "config", None), "prediction_type", None)
     return isinstance(scheduler, EulerDiscreteScheduler) and prediction == "epsilon"
@@ -321,7 +341,7 @@ def particle_guidance(
             "particle guidance reads x0 as sample - sigma * eps and needs the pinned "
             f"epsilon EulerDiscreteScheduler, not {type(scheduler).__name__}"
         )
-    embed = semantic_embedder(pipe.unet.device) if space == "semantic" else _flat
+    embed = pg_embedder(space, pipe.unet.device if space == "semantic" else None)
     original = scheduler.step
 
     def step(model_output, timestep, sample, *args, **kwargs):
@@ -330,11 +350,10 @@ def particle_guidance(
         if weight == 0.0:
             return original(model_output, timestep, sample, *args, **kwargs)
         sigma = float(scheduler.sigmas[index])
-        x0 = sample.float() - sigma * model_output.float()
-        grid = pg_grid(x0.shape[-2], x0.shape[-1], space)
-        shift = (strength * weight / sigma) * repulsion(x0, grid, embed)
-        guided = (model_output.float() - shift).to(model_output.dtype)
-        return original(guided, timestep, sample, *args, **kwargs)
+        guided = pg_eps(model_output, sample, sigma, strength, weight, space, embed)
+        return original(
+            guided.to(model_output.dtype), timestep, sample, *args, **kwargs
+        )
 
     scheduler.step = step
     try:
