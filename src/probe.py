@@ -12,13 +12,13 @@ from .eval import PROMPTS, mean_se
 from .inference import ADAPTER_BASE_PATH, load_pipe
 from .model import NUM_INFERENCE_STEPS
 from .sampler import (
-    ALL_SEGMENTS,
     COND_HI,
     COND_LO,
     NEGATIVE_PROMPT,
-    adapter_weights,
+    AdapterSwitch,
     anchor_generate,
     lie_about_noise,
+    step_adapters,
 )
 
 SEED_STRIDE = 100
@@ -111,14 +111,6 @@ def plan_groups(
     if current:
         groups.append(current)
     return groups
-
-
-def step_adapter_weights(
-    step: int, num_inference_steps: int, strength: float
-) -> list[float]:
-    if step > 0 and step == num_inference_steps - 1:
-        return [0.0, 0.0, 0.0]
-    return adapter_weights(step, strength)
 
 
 def _cond_half(value, batch: int):
@@ -302,14 +294,11 @@ def probe_prompt(pipe, encoded, seeds: list[int], args, use_lora: bool) -> dict:
 
     points = hook_points(pipe.unet)
     result: dict[str, dict] = {}
+    switch = AdapterSwitch(pipe)
     try:
         for step in at:
             if use_lora:
-                pipe.enable_lora()
-                pipe.set_adapters(
-                    ALL_SEGMENTS,
-                    step_adapter_weights(step, args.steps, args.strength),
-                )
+                switch.apply(*step_adapters(step, args.steps, args.strength))
             else:
                 pipe.disable_lora()
             with lie_about_noise(pipe, args.offset, args.gamma):

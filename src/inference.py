@@ -9,7 +9,13 @@ from PIL import Image
 
 from .encoding import encode_for_sampling
 from .model import SINGLE_ADAPTER, load_pipeline
-from .sampler import ALL_SEGMENTS, NEGATIVE_PROMPT, adapter_weights, prior_latents
+from .sampler import (
+    ALL_SEGMENTS,
+    NEGATIVE_PROMPT,
+    AdapterSwitch,
+    prior_latents,
+    step_adapters,
+)
 
 ADAPTER_BASE_PATH = "./creative-lora"
 
@@ -94,17 +100,21 @@ def _prior(pipe, generators, batch, width, height, num_inference_steps, latent_l
     )
 
 
-def make_segment_callback(use_lora, num_inference_steps, strength):
+def start_adapters(pipe, use_lora, num_inference_steps, strength) -> AdapterSwitch:
+    switch = AdapterSwitch(pipe)
+    if use_lora:
+        switch.apply(*step_adapters(0, num_inference_steps, strength))
+    else:
+        pipe.disable_lora()
+    return switch
+
+
+def make_segment_callback(switch, use_lora, num_inference_steps, strength):
     last_step = num_inference_steps - 1
 
     def callback(pipe, step_index, timestep, callback_kwargs):  # noqa: ARG001
-        if not use_lora:
-            return callback_kwargs
-
-        if step_index + 1 == last_step:
-            pipe.set_adapters(ALL_SEGMENTS, [0.0, 0.0, 0.0])
-        else:
-            pipe.set_adapters(ALL_SEGMENTS, adapter_weights(step_index + 1, strength))
+        if use_lora and step_index < last_step:
+            switch.apply(*step_adapters(step_index + 1, num_inference_steps, strength))
         return callback_kwargs
 
     return callback
@@ -139,11 +149,7 @@ def infer_batch(
     text_pooled = text_pooled.expand(batch_size, -1)
     neg_pooled = neg_pooled.expand(batch_size, -1)
 
-    if use_lora:
-        pipe.enable_lora()
-        pipe.set_adapters(ALL_SEGMENTS, adapter_weights(0, strength))
-    else:
-        pipe.disable_lora()
+    switch = start_adapters(pipe, use_lora, num_inference_steps, strength)
 
     # pyrefly: ignore [unsupported-operation]
     seeds = [seed + i for i in range(batch_size)]
@@ -164,7 +170,7 @@ def infer_batch(
         generator=generators,
         latents=latents,
         callback_on_step_end=make_segment_callback(
-            use_lora, num_inference_steps, strength
+            switch, use_lora, num_inference_steps, strength
         ),
         callback_on_step_end_tensor_inputs=["latents"],
     ).images
@@ -184,14 +190,10 @@ def infer_with_evolution(
 ):
     text_emb, text_pooled, neg_emb, neg_pooled = _encode_for_pipe(pipe, prompt)
 
-    if use_lora:
-        pipe.enable_lora()
-        pipe.set_adapters(ALL_SEGMENTS, adapter_weights(0, strength))
-    else:
-        pipe.disable_lora()
+    switch = start_adapters(pipe, use_lora, num_inference_steps, strength)
 
     captured_latents = []
-    segment_cb = make_segment_callback(use_lora, num_inference_steps, strength)
+    segment_cb = make_segment_callback(switch, use_lora, num_inference_steps, strength)
 
     def callback(p, step_index, timestep, callback_kwargs):
         result = segment_cb(p, step_index, timestep, callback_kwargs)

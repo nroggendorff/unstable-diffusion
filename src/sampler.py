@@ -78,6 +78,50 @@ def adapter_weights(step_index: int, strength: float = 1.0) -> list[float]:
     return weights
 
 
+def step_adapter_weights(
+    step: int, num_inference_steps: int, strength: float
+) -> list[float]:
+    if step > 0 and step == num_inference_steps - 1:
+        return [0.0, 0.0, 0.0]
+    return adapter_weights(step, strength)
+
+
+def active_adapters(adapters, weights) -> tuple[list[str], list[float]]:
+    pairs = [(name, weight) for name, weight in zip(adapters, weights) if weight != 0.0]
+    return [name for name, _ in pairs], [weight for _, weight in pairs]
+
+
+def step_adapters(
+    step: int, num_inference_steps: int, strength: float
+) -> tuple[list[str], list[float]]:
+    return active_adapters(
+        ALL_SEGMENTS, step_adapter_weights(step, num_inference_steps, strength)
+    )
+
+
+_UNKNOWN = object()
+
+
+class AdapterSwitch:
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.state = _UNKNOWN
+
+    def apply(self, names: list[str], scales: list[float]):
+        state = (tuple(names), tuple(scales))
+        if state == self.state:
+            return
+        if names:
+            self.pipe.enable_lora()
+            self.pipe.set_adapters(names, scales)
+        else:
+            self.pipe.disable_lora()
+        self.state = state
+
+    def forget(self):
+        self.state = _UNKNOWN
+
+
 def progress(step_index: int, num_inference_steps: int) -> float:
     return 1.0 - step_index / max(num_inference_steps - 1, 1)
 
@@ -645,9 +689,9 @@ def anchor_generate(
     positive_pooled = positive_pooled.expand(batch, -1)
     negative_pooled = negative_pooled.expand(batch, -1)
 
+    switch = AdapterSwitch(pipe)
     if use_lora:
-        pipe.enable_lora()
-        pipe.set_adapters(ALL_SEGMENTS, adapter_weights(0, strength))
+        switch.apply(*step_adapters(0, num_inference_steps, strength))
     else:
         pipe.disable_lora()
 
@@ -678,11 +722,8 @@ def anchor_generate(
     )
 
     def callback(p, step_index, timestep, callback_kwargs):  # noqa: ARG001
-        if use_lora:
-            if step_index + 1 == last_step:
-                p.set_adapters(ALL_SEGMENTS, [0.0, 0.0, 0.0])
-            else:
-                p.set_adapters(ALL_SEGMENTS, adapter_weights(step_index + 1, strength))
+        if use_lora and step_index < last_step:
+            switch.apply(*step_adapters(step_index + 1, num_inference_steps, strength))
 
         p._guidance_scale = raw_guidance(min(step_index + 1, last_step))
 

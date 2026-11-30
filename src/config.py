@@ -60,6 +60,7 @@ def get_config() -> argparse.Namespace:
     add("save_every", int, 0)
     add("resume_dir", str, "")
     add("resume_step", int, 0)
+    add("compile", _bool, False)
 
     parser.add_argument("--output_dir", type=str, default=default_output_dir())
 

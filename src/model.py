@@ -66,6 +66,16 @@ def compile_blocks(unet) -> int:
     return len(blocks)
 
 
+def keep_lora_input_dtype(model) -> int:
+    from peft.tuners.tuners_utils import BaseTunerLayer
+
+    layers = [m for m in model.modules() if isinstance(m, BaseTunerLayer)]
+    for layer in layers:
+        # pyrefly: ignore [missing-attribute]
+        layer.cast_input_dtype_enabled = False
+    return len(layers)
+
+
 def get_lora_config(
     rank: int = LORA_RANK, alpha: int = LORA_ALPHA, targets: str = "all"
 ):

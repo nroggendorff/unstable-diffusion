@@ -12,6 +12,8 @@ from peft import get_peft_model
 
 from .config import get_config
 from .model import (
+    compile_blocks,
+    keep_lora_input_dtype,
     load_model,
     load_unet,
     get_lora_config,
@@ -116,10 +118,6 @@ def check_resume(cfg: argparse.Namespace, segments: list[str]):
         )
 
 
-def _make_inputs_require_grad(module, input, output):  # noqa: ARG001
-    output.requires_grad_(True)
-
-
 def apply_conditioning_augmentation(
     text_emb: torch.Tensor,
     pooled: torch.Tensor,
@@ -201,10 +199,12 @@ def train_segment(
     unet.to(DEVICE)
     torch.cuda.empty_cache()
 
-    unet.base_model.model.conv_in.register_forward_hook(_make_inputs_require_grad)
+    keep_lora_input_dtype(unet)
     # pyrefly: ignore [not-callable]
     unet.enable_gradient_checkpointing()
     unet.train()
+    if cfg.compile:
+        print(f"Compiling {compile_blocks(unet)} UNet blocks")
 
     trainable = [p for p in unet.parameters() if p.requires_grad]
     optimizer = bnb.optim.AdamW8bit(unet.parameters(), lr=cfg.lr)
@@ -436,7 +436,7 @@ def train(cfg: argparse.Namespace):
         f"mask_gain={cfg.mask_gain}, "
         f"caption_subset={cfg.caption_subset_prob}/{cfg.caption_subset_min}, "
         f"save_every={cfg.save_every}, cache_only={cfg.cache_only}, "
-        f"resume={cfg.resume_dir or None}@{cfg.resume_step}, "
+        f"resume={cfg.resume_dir or None}@{cfg.resume_step}, compile={cfg.compile}, "
         f"output_dir={cfg.output_dir}"
     )
 

@@ -32,6 +32,7 @@ from .model import (
     NUM_INFERENCE_STEPS,
     compile_blocks,
     get_lora_config,
+    keep_lora_input_dtype,
     load_pipeline,
 )
 from .sampler import (
@@ -438,6 +439,7 @@ class QualityRL:
         pipe.unet.requires_grad_(False)
         pipe.vae.requires_grad_(False)
         self.params = lora_parameters(pipe.unet)
+        keep_lora_input_dtype(pipe.unet)
         print(f"Trainable LoRA tensors: {len(self.params)}")
 
         def segment_params(segment: str, kinds=("lora_A", "lora_B")):

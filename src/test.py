@@ -127,6 +127,8 @@ from .sampler import (
     prior_latents,
     repulsion,
     rediverse_tf,
+    step_adapter_weights,
+    step_adapters,
     tf_alphas,
     tf_directions,
     token_push,
@@ -2405,6 +2407,36 @@ def _blend_pipe(unet):
     )
 
 
+def test_sampler_adapters():
+    print("\n--- sampler: only adapters with weight run, switched only on change ---")
+    steps, strength = NUM_INFERENCE_STEPS, 0.8
+    legacy = [adapter_weights(0, strength)] + [
+        [0.0, 0.0, 0.0] if i + 1 == steps - 1 else adapter_weights(i + 1, strength)
+        for i in range(steps - 1)
+    ]
+    expected = [
+        {name: w for name, w in zip(ALL_SEGMENTS, weights) if w != 0.0}
+        for weights in legacy
+    ]
+    unet = _BlendUNet()
+    switch = AdapterSwitch(_blend_pipe(unet))
+    seen = []
+    for step in range(steps):
+        switch.apply(*step_adapters(step, steps, strength))
+        seen.append(dict(unet.active))
+    check(
+        "each step runs exactly the non-zero adapters of the old all-three callback",
+        seen == expected,
+    )
+    check("the final step runs with LoRA off", seen[-1] == {})
+    changes = 1 + sum(expected[i] != expected[i - 1] for i in range(1, steps))
+    check(
+        "the switch calls set_adapters or disable_lora only when the blend changes",
+        len(unet.calls) == changes and changes < steps // 2,
+        f"{len(unet.calls)} switches over {steps} steps",
+    )
+
+
 def test_chain_blend_weights():
     print("\n--- chain: each adapter's gradient is weighted by its blend weight ---")
     steps = NUM_INFERENCE_STEPS
@@ -3594,7 +3626,6 @@ def test_probe():
         paired_ratios,
         plan_groups,
         relative_error,
-        step_adapter_weights,
     )
 
     print("\n--- probe: block variance and participation ratio ---")
@@ -3827,6 +3858,7 @@ def main() -> int:
     test_normalize_grad()
     test_chain_lora_keys()
     test_chain_window()
+    test_sampler_adapters()
     test_chain_blend_weights()
     test_chain_teacher()
     test_chain_app_knobs()

@@ -8,11 +8,13 @@ from safetensors.torch import save_file
 
 from .sampler import (
     ALL_SEGMENTS,
+    AdapterSwitch,
     PG_HI,
     PG_LO,
     TR_LO,
     TR_SALT,
     TR_THETA,
+    active_adapters,
     adapter_weights,
     early_weight,
     pg_eps,
@@ -40,14 +42,6 @@ def normalize_grad(x: torch.Tensor, target_rms: float) -> torch.Tensor:
     if target_rms <= 0.0:
         return x
     return _NormalizeGrad.apply(x, target_rms)
-
-
-def active_adapters(adapters, weights) -> tuple[list[str], list[float]]:
-    pairs = [(name, weight) for name, weight in zip(adapters, weights) if weight != 0.0]
-    return [name for name, _ in pairs], [weight for _, weight in pairs]
-
-
-_UNKNOWN = object()
 
 
 @dataclass
@@ -169,26 +163,6 @@ class ChainRepel:
         if rows.requires_grad:
             pushed = pushed + (rows - rows.detach())
         return torch.cat([output[: -self.batch], pushed])
-
-
-class AdapterSwitch:
-    def __init__(self, pipe):
-        self.pipe = pipe
-        self.state = _UNKNOWN
-
-    def apply(self, names: list[str], scales: list[float]):
-        state = (tuple(names), tuple(scales))
-        if state == self.state:
-            return
-        if names:
-            self.pipe.enable_lora()
-            self.pipe.set_adapters(names, scales)
-        else:
-            self.pipe.disable_lora()
-        self.state = state
-
-    def forget(self):
-        self.state = _UNKNOWN
 
 
 def sample_grad_window(rng, trainable_steps: int, window: int) -> set[int]:

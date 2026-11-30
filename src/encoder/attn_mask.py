@@ -94,11 +94,13 @@ class CrossAttentionCapture:
         self.store = []
         self._content = None
         self._latent_hw = None
+        self._processor = _CapturingProcessor(self)
 
     def set_context(self, token_content_mask: torch.Tensor, latent_hw: tuple):
         self._content = token_content_mask.float()
         self._latent_hw = latent_hw
 
+    @torch.compiler.disable
     def absorb(self, weights: torch.Tensor):
         if self._content is None or self._latent_hw is None:
             return
@@ -132,7 +134,7 @@ class CrossAttentionCapture:
 
         self._original = dict(self._target.attn_processors)
         merged = {
-            name: _CapturingProcessor(self) if "attn2" in name else proc
+            name: self._processor if "attn2" in name else proc
             for name, proc in self._original.items()
         }
 
