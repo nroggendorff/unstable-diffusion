@@ -83,7 +83,7 @@ from .eval import (
     space_summary,
     textual_probability,
 )
-from .features import SPACES, VGG_BLOCKS, project
+from .features import SPACES, VGG_BLOCKS, VGG_LAYERS, project, vgg_stats
 from .inference import make_two_row_grid
 from .io import load_lora, save_lora
 from .loss import compute_diffusion_loss, min_snr_weight
@@ -92,13 +92,19 @@ from .rl import (
     SPACE_DEFAULTS,
     PRESETS,
     adapter_exposure,
+    ceiling_penalty,
     clip_by_exposure,
     composed_prompt,
     decode_pixels,
     draw_settings,
+    fit_style_frame,
     floor_penalty,
+    load_style_frame,
     random_settings,
     scaled_bucket,
+    style_gap,
+    term_latent_grads,
+    unit_range,
 )
 from .sampler import (
     ALL_SEGMENTS,
@@ -3614,6 +3620,108 @@ def test_token_repel():
     )
 
 
+def test_style_tether():
+    print("\n--- RL: style tether ---")
+    torch.manual_seed(31)
+    layers: list[torch.nn.Module] = []
+    channels, widths = 3, []
+    for index in range(VGG_LAYERS[-1] + 1):
+        if index % 2 == 0:
+            layers.append(torch.nn.Conv2d(channels, 4, 3, padding=1))
+            channels = 4
+        else:
+            layers.append(torch.nn.ReLU())
+        if index in (4, 9, 18, 27):
+            layers[-1] = torch.nn.MaxPool2d(2)
+        if index in VGG_LAYERS:
+            widths.append(channels)
+    vgg = torch.nn.Sequential(*layers).requires_grad_(False)
+    pixels = (torch.rand(2, 3, 96, 64) * 2 - 1).requires_grad_(True)
+    stats = vgg_stats(vgg, unit_range(pixels))
+    check(
+        "VGG style stats are a mean and a std per channel at each tapped layer",
+        tuple(stats.shape) == (2, 2 * sum(widths)),
+        str(tuple(stats.shape)),
+    )
+    stats[0].sum().backward()
+    stats_grad = pixels.grad
+    assert stats_grad is not None
+    check(
+        "the style stats do not detach: gradient reaches the pixels",
+        float(stats_grad[0].abs().sum()) > 0 and float(stats_grad[1].abs().sum()) == 0,
+    )
+
+    dim = sum(VGG_BLOCKS)
+    units = torch.rand(dim) * 100 + 0.01
+    offsets = torch.randn(dim) * 50
+    pool = torch.randn(64, dim) * units + offsets
+    centre, scale = fit_style_frame(pool)
+    policy, reference = pool[:32], pool[32:]
+    gap = style_gap(policy, reference, centre, scale)
+    rescale = torch.rand(dim) * 10 + 0.1
+    shift = torch.randn(dim) * 20
+    moved = pool * rescale + shift
+    again = style_gap(moved[:32], moved[32:], *fit_style_frame(moved))
+    check(
+        "the style gap ignores per-channel units and offsets",
+        torch.allclose(gap, again, rtol=1e-3, atol=1e-3),
+        f"max diff {(gap - again).abs().max().item():.2e}",
+    )
+    check(
+        "a sample has no style gap to itself",
+        float(style_gap(policy, policy, centre, scale).max()) < 1e-3,
+    )
+    independent = gap.median().item()
+    check(
+        "two independent samples sit about sqrt(2 x blocks) apart",
+        abs(independent / (2 * len(VGG_BLOCKS)) ** 0.5 - 1.0) < 0.1,
+        f"median {independent:.3f} vs {(2 * len(VGG_BLOCKS)) ** 0.5:.3f}",
+    )
+
+    values = torch.tensor([0.0, 1.0, 2.0, 3.0, 8.0], requires_grad=True)
+    penalty = ceiling_penalty(values, 2.0, 0.1)
+    penalty.sum().backward()
+    values_grad = values.grad
+    assert values_grad is not None
+    check(
+        "below the tolerance the style tether gives no push",
+        abs(values_grad[0].item()) < 1e-4 and penalty[0].item() < 1e-4,
+        f"grad {values_grad[0].item():.2e}",
+    )
+    check(
+        "far above the tolerance the style tether is linear (slope +1)",
+        abs(values_grad[4].item() - 1.0) < 1e-3 and abs(penalty[4].item() - 6.0) < 1e-3,
+        f"grad {values_grad[4].item():.4f} penalty {penalty[4].item():.4f}",
+    )
+
+    latents = torch.randn(2, 4, requires_grad=True)
+    terms = dict(
+        double=(2 * latents).sum(-1),
+        frozen=torch.ones(2),
+    )
+    norms = term_latent_grads(terms, latents)
+    check(
+        "term gradients are measured at the latent, skipping terms without one",
+        set(norms) == {"double"} and abs((norms["double"] or 0.0) - 8**0.5) < 1e-5,
+        str(norms),
+    )
+
+    basin = torch.randn(10, dim) * units + offsets
+    base = [torch.randn(6, dim) * units + offsets for _ in range(3)]
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "eval"))
+        torch.save(
+            {"spaces": {"style": {"basin": basin.half(), "base": base}}},
+            os.path.join(tmp, "eval", "features.pt"),
+        )
+        loaded = load_style_frame(tmp)
+    expected = fit_style_frame(torch.cat([basin.half().float()] + base))
+    check(
+        "an eval's style frame is its basin and base rows, as the eval pools them",
+        all(torch.allclose(a, b) for a, b in zip(loaded, expected)),
+    )
+
+
 def test_probe():
     from .probe import (
         _cond_half,
@@ -3866,6 +3974,7 @@ def main() -> int:
     test_sampling_chunk_mask()
     test_clip_by_exposure()
     test_rl_reward()
+    test_style_tether()
     test_probe()
 
     print()

@@ -25,6 +25,7 @@ from .chain import (
 from .config import default_output_dir
 from .dataset import DATASET_ID
 from .encoding import encode_for_sampling_masked, subset_caption
+from .features import VGG_BLOCKS, StyleStats, standardize
 from .inference import ADAPTER_BASE_PATH, load_pipe
 from .model import (
     DEVICE,
@@ -287,6 +288,54 @@ def floor_penalty(value: torch.Tensor, floor: float, temperature: float):
     return F.softplus((floor - value) / temperature) * temperature
 
 
+def ceiling_penalty(value: torch.Tensor, ceiling: float, temperature: float):
+    return floor_penalty(-value, -ceiling, temperature)
+
+
+def fit_style_frame(raw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    raw = raw.float()
+    return raw.mean(0), raw.std(0)
+
+
+def style_gap(
+    policy: torch.Tensor,
+    reference: torch.Tensor,
+    centre: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    a = standardize(policy, centre, scale, VGG_BLOCKS)
+    b = standardize(reference, centre, scale, VGG_BLOCKS)
+    return ((a - b).square().sum(-1) + 1e-8).sqrt()
+
+
+def style_frame_path(path: str) -> str:
+    return path if path.endswith(".pt") else os.path.join(path, "eval", "features.pt")
+
+
+def load_style_frame(path: str) -> tuple[torch.Tensor, torch.Tensor]:
+    data = torch.load(style_frame_path(path), map_location="cpu", weights_only=False)
+    style = data["spaces"]["style"]
+    return fit_style_frame(
+        torch.cat([style["basin"].float()] + [f.float() for f in style["base"]])
+    )
+
+
+def unit_range(pixels: torch.Tensor) -> torch.Tensor:
+    return (pixels + 1.0) / 2.0
+
+
+def term_latent_grads(terms: dict, latents: torch.Tensor) -> dict:
+    norms: dict[str, float | None] = {}
+    for name, value in terms.items():
+        if not value.requires_grad:
+            continue
+        (grad,) = torch.autograd.grad(
+            value.mean(), latents, retain_graph=True, allow_unused=True
+        )
+        norms[name] = None if grad is None else float(grad.norm())
+    return norms
+
+
 def scaled_bucket(bucket: tuple[int, int], scale: float) -> tuple[int, int]:
     width, height = (max(256, int(round(side * scale / 32)) * 32) for side in bucket)
     return width, height
@@ -380,6 +429,13 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--tether_temp", type=float, default=0.02)
     parser.add_argument("--tether_negative", type=int, default=1)
     parser.add_argument("--distill_weight", type=float, default=0.0)
+    parser.add_argument("--style_tether_weight", type=float, default=0.0)
+    parser.add_argument("--style_tether_tolerance", type=float, default=1.0)
+    parser.add_argument("--style_tether_pct", type=float, default=None)
+    parser.add_argument("--style_tether_temp", type=float, default=0.1)
+    parser.add_argument("--style_reference", choices=["own", "tether"], default="own")
+    parser.add_argument("--style_frame", type=str, default="")
+    parser.add_argument("--term_grads", type=int, default=0)
     parser.add_argument("--calibration_steps", type=int, default=8)
     parser.add_argument("--unet_checkpoint", type=int, default=1)
     parser.add_argument("--save_every", type=int, default=50)
@@ -400,6 +456,16 @@ def get_args() -> argparse.Namespace:
             "the app's repulsion knobs act on the whole batch, so --settings app "
             "needs --candidates equal to --batch"
         )
+    style_calibrates = not args.style_frame or args.style_tether_pct is not None
+    if (
+        args.style_tether_weight > 0.0
+        and style_calibrates
+        and args.calibration_steps * args.batch < 2
+    ):
+        parser.error(
+            "without --style_frame, or with --style_tether_pct, the style tether "
+            "calibrates on at least two samples (--calibration_steps x --batch)"
+        )
     return args
 
 
@@ -411,6 +477,11 @@ class QualityRL:
         self.captions = caption_stream(
             stream_seed, args.caption_subset_prob, args.caption_subset_min
         )
+        self.style_frame: tuple[torch.Tensor, torch.Tensor] | None = None
+        if args.style_tether_weight > 0.0 and args.style_frame:
+            centre, scale = load_style_frame(args.style_frame)
+            self.style_frame = (centre.to(DEVICE), scale.to(DEVICE))
+        self.style_tolerance = args.style_tether_tolerance
 
         if args.fresh:
             pipe = load_pipeline()
@@ -428,7 +499,11 @@ class QualityRL:
         else:
             pipe = load_pipe(args.resume_dir or args.adapter_path)
             self.reference_adapters = REFERENCE_ADAPTERS
-            if args.tether_weight > 0.0 or args.distill_weight > 0.0:
+            if (
+                args.tether_weight > 0.0
+                or args.distill_weight > 0.0
+                or args.style_tether_weight > 0.0
+            ):
                 for segment, name in zip(ALL_SEGMENTS, REFERENCE_ADAPTERS):
                     pipe.load_lora_weights(
                         args.adapter_path,
@@ -479,6 +554,7 @@ class QualityRL:
             self.encode_device = "cpu"
             torch.cuda.empty_cache()
         self.scorer = ImageScorer(args.scorer, views=args.scorer_views).to(DEVICE)
+        self.style = StyleStats().to(DEVICE) if args.style_tether_weight > 0.0 else None
 
     def prompts(self, count: int) -> tuple[list[str], list[str]]:
         prompts, sources = [], []
@@ -498,6 +574,8 @@ class QualityRL:
         settings: dict,
         grad: bool,
         stack: contextlib.ExitStack,
+        tether_reference: bool,
+        style_reference: bool,
     ):
         args = self.args
         batch = len(prompts)
@@ -617,39 +695,62 @@ class QualityRL:
         with torch.set_grad_enabled(grad):
             generated = run(ALL_SEGMENTS, grad_steps, policy_plan, teacher=teacher)
 
-        reference = None
-        if grad and args.tether_weight > 0.0:
-            with torch.no_grad():
+        tether_plan = negative_plan if args.tether_negative else policy_plan
+        style_plan = tether_plan if args.style_reference == "tether" else policy_plan
+        reference = style = None
+        with torch.no_grad():
+            if tether_reference:
                 reference = run(
-                    reference_adapters,
-                    set(),
-                    negative_plan if args.tether_negative else policy_plan,
-                    use_lora=reference_lora,
+                    reference_adapters, set(), tether_plan, use_lora=reference_lora
+                )
+            if style_reference:
+                style = (
+                    reference
+                    if reference is not None and style_plan is tether_plan
+                    else run(
+                        reference_adapters, set(), style_plan, use_lora=reference_lora
+                    )
                 )
 
         distill = None
         if teacher is not None and teacher.losses:
             distill = torch.stack(teacher.losses).mean(0)
 
-        return generated, reference, distill, (width, height), grad_steps
+        return generated, reference, style, distill, (width, height), grad_steps
 
-    def score(self, latents, prompts):
-        embeds = self.scorer.image_embeds(decode_pixels(self.pipe.vae, latents))
+    def score(self, pixels, prompts):
+        embeds = self.scorer.image_embeds(pixels)
         text = self.scorer.text_embeds(prompts, DEVICE)
         return embeds, self.scorer.quality(embeds), self.scorer.adherence(embeds, text)
+
+    def style_raw(self, pixels: torch.Tensor) -> torch.Tensor:
+        assert self.style is not None
+        return self.style(unit_range(pixels))
 
     @torch.no_grad()
     def calibrate(self) -> tuple[float, float]:
         args = self.args
         qualities, adherences = [], []
+        style_policy, style_reference = [], []
+        style_gaps = self.style is not None and args.style_tether_pct is not None
         for _ in tqdm(range(args.calibration_steps), desc="calibrate"):
             prompts, _ = self.prompts(args.batch)
             settings = draw_settings(self.rng, args.preset_prob, args.settings)
             with contextlib.ExitStack() as stack:
-                generated, _, _, _, _ = self.rollout(prompts, settings, False, stack)
-            _, quality, adherence = self.score(generated, prompts)
+                generated, _, style, _, _, _ = self.rollout(
+                    prompts, settings, False, stack, False, style_gaps
+                )
+            pixels = decode_pixels(self.pipe.vae, generated)
+            _, quality, adherence = self.score(pixels, prompts)
             qualities.append(quality.float().cpu())
             adherences.append(adherence.float().cpu())
+            if self.style is not None:
+                style_policy.append(self.style_raw(pixels).float())
+            if style is not None:
+                style_reference.append(
+                    self.style_raw(decode_pixels(self.pipe.vae, style)).float()
+                )
+            del generated, style, pixels
 
         quality = torch.cat(qualities) if qualities else torch.zeros(1)
         adherence = torch.cat(adherences) if adherences else torch.zeros(1)
@@ -686,7 +787,44 @@ class QualityRL:
                 adherence_floor=adherence_floor,
             )
         )
+        if self.style is not None:
+            self.calibrate_style(style_policy, style_reference)
         return quality_floor, adherence_floor
+
+    def calibrate_style(self, policy: list, reference: list):
+        args = self.args
+        source = args.style_frame
+        if self.style_frame is None:
+            self.style_frame = fit_style_frame(torch.cat(policy + reference))
+            source = f"{len(policy) + len(reference)} calibration images"
+        centre, scale = self.style_frame
+        record: dict = dict(frame=source)
+        line = f"  style frame from {source}"
+        if reference:
+            gaps = style_gap(torch.cat(policy), torch.cat(reference), centre, scale)
+            gaps = gaps.cpu()
+            if args.style_tether_pct is not None:
+                self.style_tolerance = torch.quantile(
+                    gaps, args.style_tether_pct / 100
+                ).item()
+            q = torch.quantile(gaps, torch.tensor([0.1, 0.25, 0.5, 0.75, 0.9]))
+            line += (
+                f"; gap {' / '.join(f'{v:.3f}' for v in q.tolist())} "
+                f"({(gaps > self.style_tolerance).float().mean().item():.0%} above)"
+            )
+            record["gaps"] = gaps.tolist()
+        print(
+            f"{line}; tolerance {self.style_tolerance:.3f} "
+            f"(reference: {args.style_reference})"
+        )
+        record["tolerance"] = self.style_tolerance
+        self.log(style_calibration=record)
+        torch.save(
+            dict(
+                centre=centre.cpu(), scale=scale.cpu(), tolerance=self.style_tolerance
+            ),
+            os.path.join(args.output_dir, "style_frame.pt"),
+        )
 
     def log(self, **record):
         if not self.log_path:
@@ -721,39 +859,71 @@ class QualityRL:
             prompts, sources = self.prompts(args.batch)
             settings = draw_settings(self.rng, args.preset_prob, args.settings)
             with contextlib.ExitStack() as stack:
-                generated, reference, distill, size, grad_steps = self.rollout(
-                    prompts, settings, True, stack
+                generated, reference, style, distill, size, grad_steps = self.rollout(
+                    prompts,
+                    settings,
+                    True,
+                    stack,
+                    args.tether_weight > 0.0,
+                    self.style is not None,
                 )
                 exposure = adapter_exposure(grad_steps, settings["strength"], steps)
 
-                embeds, quality, adherence = self.score(generated, prompts)
-                penalty = floor_penalty(quality, quality_floor, args.quality_temp)
-                penalty = penalty + args.adherence_weight * floor_penalty(
-                    adherence, adherence_floor, args.adherence_temp
+                pixels = decode_pixels(self.pipe.vae, generated)
+                embeds, quality, adherence = self.score(pixels, prompts)
+                terms = dict(
+                    quality=floor_penalty(quality, quality_floor, args.quality_temp),
+                    adherence=args.adherence_weight
+                    * floor_penalty(adherence, adherence_floor, args.adherence_temp),
                 )
 
                 identity = torch.ones_like(quality)
+                reference_pixels = None
                 if reference is not None:
                     with torch.no_grad():
-                        reference_embeds = self.scorer.image_embeds(
-                            decode_pixels(self.pipe.vae, reference)
-                        )
+                        reference_pixels = decode_pixels(self.pipe.vae, reference)
+                        reference_embeds = self.scorer.image_embeds(reference_pixels)
                     identity = self.scorer.identity(embeds, reference_embeds)
-                    penalty = penalty + args.tether_weight * floor_penalty(
+                    terms["tether"] = args.tether_weight * floor_penalty(
                         identity, args.tether_floor, args.tether_temp
                     )
+
+                gap = None
+                if style is not None and self.style_frame is not None:
+                    with torch.no_grad():
+                        style_pixels = (
+                            reference_pixels
+                            if style is reference and reference_pixels is not None
+                            else decode_pixels(self.pipe.vae, style)
+                        )
+                        reference_style = self.style_raw(style_pixels)
+                    gap = style_gap(
+                        self.style_raw(pixels), reference_style, *self.style_frame
+                    )
+                    terms["style"] = args.style_tether_weight * ceiling_penalty(
+                        gap, self.style_tolerance, args.style_tether_temp
+                    )
+                    del style_pixels
+                del reference_pixels
 
                 if distill is None:
                     distill = torch.zeros_like(quality)
                 else:
-                    penalty = penalty + args.distill_weight * distill
+                    terms["distill"] = args.distill_weight * distill
 
+                penalty = torch.stack(list(terms.values())).sum(0)
                 loss = penalty.mean()
                 if not torch.isfinite(loss):
                     print(f"\nstep {step}: non-finite loss, skipped")
                     self.log(step=step, skipped="non-finite loss")
-                    del generated, reference, loss
+                    del generated, reference, style, pixels, terms, loss
                     continue
+
+                term_grads = None
+                if args.term_grads and step % args.term_grads == 0:
+                    term_grads = term_latent_grads(
+                        {k: v for k, v in terms.items() if k != "distill"}, generated
+                    )
 
                 loss.backward()
             exposed = dict(zip(ALL_SEGMENTS, exposure))
@@ -769,6 +939,7 @@ class QualityRL:
                 quality=quality.tolist(),
                 adherence=adherence.tolist(),
                 identity=identity.tolist(),
+                style=None if gap is None else gap.tolist(),
                 distill=distill.tolist(),
                 grad_norm=grad_norm,
                 segment_grad_norm=segment_grads,
@@ -782,6 +953,8 @@ class QualityRL:
                 seconds=time.perf_counter() - started,
                 prompts=prompts,
             )
+            if term_grads is not None:
+                record["term_grads"] = term_grads
             if step % 10 == 0 or step + 1 == args.steps:
                 record["b_norm"] = {
                     segment: group_norm(list(params))
@@ -789,20 +962,26 @@ class QualityRL:
                 }
             self.log(**record)
 
-            pbar.set_postfix(
+            postfix = dict(
                 loss=f"{loss.item():.3f}",
                 q=f"{quality.mean().item():.2f}",
                 qmin=f"{quality.min().item():.2f}",
                 adh=f"{adherence.mean().item():.3f}",
                 ident=f"{identity.mean().item():.3f}",
                 dist=f"{distill.mean().item():.4f}",
+            )
+            if gap is not None:
+                postfix["sty"] = f"{gap.mean().item():.2f}"
+            pbar.set_postfix(
+                **postfix,
                 gnorm=f"{grad_norm:.2e}",
                 win=f"{min(grad_steps)}-{max(grad_steps)}",
                 res=f"{size[0]}x{size[1]}",
                 vram=f"{torch.cuda.max_memory_allocated() / 2**30:.1f}G",
             )
 
-            del generated, reference, distill, embeds, loss, penalty
+            del generated, reference, style, distill, embeds, pixels, terms, gap
+            del loss, penalty
             if step % 10 == 0:
                 torch.cuda.empty_cache()
 

@@ -37,6 +37,24 @@ def _resize(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
     )
 
 
+def imagenet_normalize(pixels: torch.Tensor) -> torch.Tensor:
+    mean = torch.tensor(IMAGENET_MEAN, device=pixels.device).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=pixels.device).view(1, 3, 1, 1)
+    return (pixels.float() - mean) / std
+
+
+def vgg_stats(vgg: torch.nn.Sequential, x: torch.Tensor) -> torch.Tensor:
+    h = _resize(x, VGG_SIZE)
+    stats = []
+    with torch.autocast("cuda", dtype=torch.float16, enabled=h.is_cuda):
+        for index, layer in enumerate(vgg):
+            h = layer(h)
+            if index in VGG_LAYERS:
+                flat = h.float().flatten(2)
+                stats += [flat.mean(-1), flat.std(-1)]
+    return torch.cat(stats, -1)
+
+
 class FeatureSpaces(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -49,22 +67,26 @@ class FeatureSpaces(torch.nn.Module):
         return super().train(False)
 
     def forward(self, pixels: torch.Tensor) -> dict[str, torch.Tensor]:
-        mean = torch.tensor(IMAGENET_MEAN, device=pixels.device).view(1, 3, 1, 1)
-        std = torch.tensor(IMAGENET_STD, device=pixels.device).view(1, 3, 1, 1)
-        x = (pixels.float() - mean) / std
+        x = imagenet_normalize(pixels)
         content = self.dino(pixel_values=_resize(x, DINO_SIZE)).pooler_output
-        h = _resize(x, VGG_SIZE)
-        stats = []
-        with torch.autocast("cuda", dtype=torch.float16, enabled=h.is_cuda):
-            for index, layer in enumerate(self.vgg):
-                h = layer(h)
-                if index in VGG_LAYERS:
-                    flat = h.float().flatten(2)
-                    stats += [flat.mean(-1), flat.std(-1)]
         return {
             "content": F.normalize(content.float(), dim=-1),
-            "style": torch.cat(stats, -1),
+            "style": vgg_stats(self.vgg, x),
         }
+
+
+class StyleStats(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.vgg = load_vgg_features()
+        self.requires_grad_(False)
+        self.eval()
+
+    def train(self, mode: bool = True):  # noqa: ARG002
+        return super().train(False)
+
+    def forward(self, pixels: torch.Tensor) -> torch.Tensor:
+        return vgg_stats(self.vgg, imagenet_normalize(pixels))
 
 
 def standardize(
