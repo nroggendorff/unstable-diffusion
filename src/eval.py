@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+from typing import Any
 
 import numpy as np
 import torch
@@ -26,6 +27,7 @@ from .sampler import (
     TF_SAMPLES,
     TF_SEED_OFFSET,
     TR_LO,
+    TR_SITES,
     TR_THETA,
     anchor_generate,
     rediverse_tf,
@@ -127,6 +129,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tr_theta", type=float, default=TR_THETA)
     parser.add_argument("--tr_lo", type=float, default=TR_LO)
     parser.add_argument("--tr_preserve", type=int, default=0)
+    parser.add_argument("--tr_sites", choices=list(TR_SITES), default="all")
     parser.add_argument("--prompt_limit", type=int, default=0)
     parser.add_argument("--no_contact_sheets", action="store_true")
     parser.add_argument(
@@ -363,6 +366,7 @@ _LORA_ONLY_ARGS = (
     "tr_theta",
     "tr_lo",
     "tr_preserve",
+    "tr_sites",
 )
 _BASE_FREE_ARGS = _UNPAIRED_ARGS + ("base_from", "strength") + _LORA_ONLY_ARGS
 
@@ -560,11 +564,12 @@ def main():
     )
 
     black = {"basin": 0, "lora": 0, "base": 0}
-    repel = dict(
+    repel: dict[str, Any] = dict(
         tr_delta=args.tr_delta,
         tr_theta=args.tr_theta,
         tr_lo=args.tr_lo,
         tr_preserve=bool(args.tr_preserve),
+        tr_sites=args.tr_sites,
     )
 
     tf_steps = [int(s) for s in args.tf_steps.split(",") if s.strip()]

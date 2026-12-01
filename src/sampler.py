@@ -489,6 +489,11 @@ TR_LO = 0.9
 TR_PARALLEL = 0.99
 TR_SEARCH = 1 << 26
 TR_SALT = 0x7E9E1
+TR_SITES = {
+    "all": ("down_blocks.", "mid_block.", "up_blocks."),
+    "down_mid": ("down_blocks.", "mid_block."),
+    "up": ("up_blocks.",),
+}
 
 
 def nearest_other(
@@ -564,7 +569,10 @@ def token_repel(
     theta: float = TR_THETA,
     lo: float = TR_LO,
     preserve: bool = False,
+    sites: str = "all",
 ):
+    if sites not in TR_SITES:
+        raise ValueError(f"token repel sites must be one of {list(TR_SITES)}")
     batch = len(seeds)
     if delta <= 0.0 or batch < 2:
         yield
@@ -599,7 +607,7 @@ def token_repel(
     hooks += [
         module.register_forward_hook(push)
         for name, module in unet.named_modules()
-        if name.endswith(".attn1")
+        if name.endswith(".attn1") and name.startswith(TR_SITES[sites])
     ]
 
     had_forward = "forward" in vars(unet)
@@ -680,6 +688,7 @@ def anchor_generate(
     tr_theta: float = TR_THETA,
     tr_lo: float = TR_LO,
     tr_preserve: bool = False,
+    tr_sites: str = "all",
 ):
     batch = len(seeds)
     last_step = num_inference_steps - 1
@@ -755,7 +764,14 @@ def anchor_generate(
                 pipe, num_inference_steps, pg_strength, pg_lo, pg_hi, pg_space
             ),
             token_repel(
-                pipe, seeds, num_inference_steps, tr_delta, tr_theta, tr_lo, tr_preserve
+                pipe,
+                seeds,
+                num_inference_steps,
+                tr_delta,
+                tr_theta,
+                tr_lo,
+                tr_preserve,
+                tr_sites,
             ),
         ):
             result = pipe(

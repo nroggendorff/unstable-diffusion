@@ -119,6 +119,7 @@ from .sampler import (
     TF_BAND,
     TF_SITE,
     TR_PARALLEL,
+    TR_SITES,
     adapter_weights,
     cond_noise_plan,
     density_correct,
@@ -3567,6 +3568,33 @@ def test_token_repel():
     except ValueError:
         refused = True
     check("a push of 90 degrees or more is refused", refused)
+
+    attn_names = [n for n, _ in unet.named_modules() if n.endswith(".attn1")]
+    hooked = {}
+    for sites, prefixes in TR_SITES.items():
+        with token_repel(pipe, seeds, 4, 30.0, sites=sites):
+            hooked[sites] = {
+                n for n in attn_names if unet.get_submodule(n)._forward_hooks
+            }
+    after = {n for n in attn_names if unet.get_submodule(n)._forward_hooks}
+    try:
+        with token_repel(pipe, seeds, 4, 30.0, sites="nowhere"):
+            pass
+        refused = False
+    except ValueError:
+        refused = True
+    check(
+        "TokenRepel sites pick the attn1 modules by block, and unknown sites are refused",
+        hooked["all"] == set(attn_names)
+        and hooked["down_mid"]
+        == {n for n in attn_names if n.startswith(("down_blocks.", "mid_block."))}
+        and hooked["up"] == {n for n in attn_names if n.startswith("up_blocks.")}
+        and bool(hooked["down_mid"])
+        and bool(hooked["up"])
+        and not after
+        and refused,
+        ", ".join(f"{k} {len(v)}" for k, v in hooked.items()),
+    )
 
     _, never_final = run(30.0, lo=1.5)
     check(
