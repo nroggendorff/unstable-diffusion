@@ -15,7 +15,8 @@ ALL_SEGMENTS = ["early", "mid", "late"]
 NEGATIVE_PROMPT = (
     "nsfw, explicit, questionable, sensitive, suggestive, underwear, panties, "
     "lingerie, cleavage, nude, ugly, low quality, lowres, worst quality, "
-    "text, watermark, comic, speech bubble, 4koma, multiple views, english text, logo"
+    "text, watermark, comic, speech bubble, 4koma, multiple views, english text, logo, "
+    "bad anatomy, bad hands, extra arms, extra legs, missing limb, deformed, mutation"
 )
 
 _BOUNDARIES = [EARLY_SEG, EARLY_SEG + MID_SEG]
