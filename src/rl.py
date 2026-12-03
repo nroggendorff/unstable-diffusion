@@ -27,6 +27,7 @@ from .dataset import DATASET_ID
 from .encoding import encode_for_sampling_masked, subset_caption
 from .features import VGG_BLOCKS, StyleStats, standardize
 from .inference import ADAPTER_BASE_PATH, load_pipe
+from .io import load_optim, prune_optim, save_optim
 from .model import (
     DEVICE,
     LORA_RANK,
@@ -352,6 +353,7 @@ def adapter_exposure(grad_steps: set, strength: float, steps: int) -> list[float
 
 
 RESUME_SEED_STRIDE = 7919
+OPTIM_NAME = "rl"
 
 
 def parse_steps(text: str) -> set[int]:
@@ -857,6 +859,15 @@ class QualityRL:
         self.log(args=vars(args))
         quality_floor, adherence_floor = self.calibrate()
         optimizer = torch.optim.AdamW(self.params, lr=args.lr)
+        if args.resume_dir:
+            state = load_optim(args.resume_dir, OPTIM_NAME, args.resume_step, "cpu")
+            if state is None:
+                print("No optimizer state in --resume_dir; it starts fresh")
+            else:
+                optimizer.load_state_dict(state["optimizer"])
+                for group in optimizer.param_groups:
+                    group["lr"] = args.lr
+                print(f"Resumed the optimizer at step {args.resume_step}")
         save_steps = parse_steps(args.save_steps)
         steps = self.timesteps.shape[0]
 
@@ -1005,7 +1016,12 @@ class QualityRL:
             if done < args.steps and (
                 done in save_steps or (args.save_every and done % args.save_every == 0)
             ):
-                self.save(os.path.join(args.output_dir, f"step{done}"))
+                checkpoint = os.path.join(args.output_dir, f"step{done}")
+                kept = save_optim(
+                    checkpoint, OPTIM_NAME, done, optimizer=optimizer.state_dict()
+                )
+                self.save(checkpoint)
+                prune_optim(args.output_dir, OPTIM_NAME, kept)
 
         self.save(args.output_dir)
 

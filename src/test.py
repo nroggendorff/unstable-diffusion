@@ -85,7 +85,7 @@ from .eval import (
 )
 from .features import SPACES, VGG_BLOCKS, VGG_LAYERS, project, vgg_stats
 from .inference import make_two_row_grid
-from .io import load_lora, save_lora
+from .io import load_lora, load_optim, prune_optim, save_lora, save_optim
 from .loss import compute_diffusion_loss, min_snr_weight
 from .rl import (
     APP_DEFAULTS,
@@ -1600,6 +1600,82 @@ def test_lora_resume():
             except (ValueError, FileNotFoundError):
                 raised = True
             check(f"resume check rejects {bad or 'a missing segment'}", raised)
+
+
+def test_optim_resume():
+    print("\n--- train/rl: optimizer state across a resume ---")
+    torch.manual_seed(0)
+    grads = [torch.randn(4, 4) for _ in range(6)]
+
+    def run(param, optimizer, steps):
+        for grad in steps:
+            optimizer.zero_grad(set_to_none=True)
+            param.grad = grad.clone()
+            optimizer.step()
+
+    start = torch.randn(4, 4)
+    whole = torch.nn.Parameter(start.clone())
+    whole_opt = torch.optim.AdamW([whole], lr=1e-2)
+    run(whole, whole_opt, grads[:3])
+    at_three = whole.detach().clone()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        kept = save_optim(
+            os.path.join(tmp, "step3"),
+            "early",
+            3,
+            optimizer=whole_opt.state_dict(),
+            scaler={"scale": 512.0},
+        )
+        run(whole, whole_opt, grads[3:])
+
+        resumed = torch.nn.Parameter(at_three.clone())
+        resumed_opt = torch.optim.AdamW([resumed], lr=1e-2)
+        state = load_optim(os.path.join(tmp, "step3"), "early", 3, "cpu")
+        check("a saved optimizer state is found", state is not None)
+        assert state is not None
+        resumed_opt.load_state_dict(state["optimizer"])
+        run(resumed, resumed_opt, grads[3:])
+        check(
+            "a resumed optimizer continues bit for bit",
+            torch.equal(resumed.detach(), whole.detach()),
+        )
+        check("extra state round-trips", state["scaler"] == {"scale": 512.0})
+
+        fresh = torch.nn.Parameter(at_three.clone())
+        run(fresh, torch.optim.AdamW([fresh], lr=1e-2), grads[3:])
+        check(
+            "a fresh optimizer does not",
+            not torch.equal(fresh.detach(), whole.detach()),
+        )
+
+        check(
+            "the write leaves no staging file",
+            not os.path.exists(kept + ".tmp"),
+        )
+        check(
+            "a checkpoint without optimizer state reads as None",
+            load_optim(os.path.join(tmp, "step9"), "early", 9, "cpu") is None,
+        )
+        try:
+            load_optim(os.path.join(tmp, "step3"), "early", 4, "cpu")
+            raised = False
+        except ValueError:
+            raised = True
+        check("a state from another step is refused", raised)
+
+        older = save_optim(os.path.join(tmp, "step1"), "early", 1, optimizer={})
+        other = save_optim(os.path.join(tmp, "step1"), "mid", 1, optimizer={})
+        newest = save_optim(os.path.join(tmp, "step5"), "early", 5, optimizer={})
+        removed = prune_optim(tmp, "early", newest)
+        check(
+            "pruning keeps only the newest state of that name",
+            sorted(os.path.abspath(path) for path in removed)
+            == sorted(os.path.abspath(path) for path in (kept, older))
+            and os.path.exists(newest)
+            and os.path.exists(other),
+            f"removed {removed}",
+        )
 
 
 def _module_tree(names) -> torch.nn.Module:
@@ -3986,6 +4062,7 @@ def main() -> int:
     test_base_reuse()
     test_segment_plan()
     test_lora_resume()
+    test_optim_resume()
     test_lora_targets()
     test_latent_cache_persistence()
     test_curation()

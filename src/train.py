@@ -56,7 +56,7 @@ from .cache import (
     stack_text,
     BucketSampler,
 )
-from .io import load_lora, save_lora
+from .io import load_lora, load_optim, prune_optim, save_lora, save_optim
 
 SEGMENTS = ["early", "mid", "late"]
 TIMESTEP_RANGES = {**SEGMENT_TIMESTEP_RANGES, SINGLE_ADAPTER: SINGLE_ADAPTER_RANGE}
@@ -194,7 +194,7 @@ def train_segment(
         loaded = load_lora(unet, cfg.resume_dir, segment_name)
         print(
             f"Resumed {segment_name} from {cfg.resume_dir} at step {cfg.resume_step} "
-            f"({loaded} tensors; optimizer state starts fresh)"
+            f"({loaded} tensors)"
         )
     unet.to(DEVICE)
     torch.cuda.empty_cache()
@@ -209,6 +209,16 @@ def train_segment(
     trainable = [p for p in unet.parameters() if p.requires_grad]
     optimizer = bnb.optim.AdamW8bit(unet.parameters(), lr=cfg.lr)
     scaler = torch.amp.GradScaler("cuda")
+    if cfg.resume_dir:
+        state = load_optim(cfg.resume_dir, segment_name, cfg.resume_step, DEVICE)
+        if state is None:
+            print(f"No optimizer state for {segment_name} there; it starts fresh")
+        else:
+            optimizer.load_state_dict(state["optimizer"])
+            for group in optimizer.param_groups:
+                group["lr"] = cfg.lr
+            scaler.load_state_dict(state["scaler"])
+            print(f"Resumed {segment_name}'s optimizer and loss scale")
 
     capture = CrossAttentionCapture(unet, gain=cfg.mask_gain)
 
@@ -338,7 +348,16 @@ def train_segment(
 
         done = step + 1
         if cfg.save_every and done % cfg.save_every == 0 and done < cfg.train_steps:
-            save_lora(unet, os.path.join(cfg.output_dir, f"step{done}"), segment_name)
+            checkpoint = os.path.join(cfg.output_dir, f"step{done}")
+            kept = save_optim(
+                checkpoint,
+                segment_name,
+                done,
+                optimizer=optimizer.state_dict(),
+                scaler=scaler.state_dict(),
+            )
+            save_lora(unet, checkpoint, segment_name)
+            prune_optim(cfg.output_dir, segment_name, kept)
 
         if step % 20 == 0:
             torch.cuda.empty_cache()
