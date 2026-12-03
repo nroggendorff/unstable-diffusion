@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import math
 import os
 import random
@@ -40,12 +41,13 @@ from .dataset import (
     shuffle_buffer_size,
 )
 from .encoder.mask_builder import (
+    SubjectMaskBuilder,
     _gaussian_blur,
     normalize_mask,
     percentile_normalize,
     relative_normalize,
 )
-from .encoder.attn_mask import _CapturingProcessor
+from .encoder.attn_mask import CrossAttentionCapture, _CapturingProcessor
 from .encoding import (
     CHUNK_LENGTH,
     HIDDEN_SPLIT,
@@ -154,12 +156,15 @@ from .scheduler import (
     lowfreq_noise,
 )
 from .scorer import square_views
+from .timeline import record_steps, region_errors, shown_steps
 from .train import (
+    DISCREPANCY_MAX_T,
     apply_conditioning_augmentation,
     cache_path,
     check_resume,
     finite_stages,
     first_nonfinite,
+    mask_and_noise,
     segment_plan,
     TIMESTEP_RANGES,
 )
@@ -4030,6 +4035,193 @@ def test_probe():
     )
 
 
+def test_timeline():
+    from diffusers import EulerDiscreteScheduler
+
+    print("\n--- timeline: recorded sampler steps and the shared training noise ---")
+    torch.manual_seed(0)
+    check(
+        "every other step of 30 is 0..28", shown_steps(30, 2) == list(range(0, 30, 2))
+    )
+
+    sample = 14.0 * torch.randn(2, 4, 16, 24)
+    eps = torch.randn(2, 4, 16, 24)
+    plain, traced = _euler_30(), _euler_30()
+    first, second = plain.timesteps[0], plain.timesteps[1]
+    sigma = float(plain.sigmas[0])
+    frames: dict = {}
+    with record_steps(traced, {0}, frames):
+        traced_prev, traced_x0 = traced.step(eps, first, sample, return_dict=False)
+        traced.step(eps, second, traced_prev, return_dict=False)
+    plain_prev, plain_x0 = plain.step(eps, first, sample, return_dict=False)
+    check(
+        "recording leaves the scheduler's output unchanged",
+        torch.equal(traced_prev, plain_prev) and torch.equal(traced_x0, plain_x0),
+    )
+    check("only the kept steps are recorded", sorted(frames) == [0])
+    model_input, x0 = frames[0]
+    check(
+        "the recorded input is the UNet's scaled input sample / sqrt(sigma^2 + 1)",
+        torch.allclose(model_input.float(), sample / (sigma**2 + 1) ** 0.5, atol=2e-3),
+    )
+    check(
+        "the recorded x0 is Euler's own sample - sigma * eps, stored in fp16",
+        torch.equal(x0, plain_x0.half())
+        and torch.allclose(plain_x0, sample - sigma * eps, atol=1e-4),
+        f"max err {(plain_x0 - (sample - sigma * eps)).abs().max().item():.1e}",
+    )
+    check(
+        "the scheduler's own step is back after the block", "step" not in vars(traced)
+    )
+
+    traced = _euler_30()
+    frames = {}
+    with record_steps(traced, {0}, frames):
+        out = traced.step(eps, first, sample)
+    check(
+        "the return_dict path records pred_original_sample",
+        torch.equal(frames[0][1], out.pred_original_sample.half()),
+    )
+
+    traced = _euler_30()
+    frames = {}
+    with record_steps(traced, {0}, frames):
+        with particle_guidance(
+            SimpleNamespace(scheduler=traced), NUM_INFERENCE_STEPS, 0.3, 0.5, 0.75
+        ):
+            _, guided_x0 = traced.step(eps, first, sample, return_dict=False)
+    check(
+        "under particle guidance the recorded x0 is the pushed one the sampler uses",
+        torch.equal(frames[0][1], guided_x0.half())
+        and not torch.allclose(guided_x0, plain_x0),
+    )
+    check(
+        "both wrappers are gone after the blocks",
+        "step" not in vars(traced)
+        and getattr(traced.step, "__func__", None) is EulerDiscreteScheduler.step,
+    )
+
+    clean = torch.zeros(1, 4, 8, 8)
+    off = clean.clone()
+    off[..., :, 4:] = 1.0
+    half_mask = torch.zeros(1, 1, 8, 8)
+    half_mask[..., :, :4] = 1.0
+    errors = region_errors(off, clean, half_mask)
+    check(
+        "region errors split by the mask: subject 0, background 1, all sqrt(0.5)",
+        abs(errors["subj"]) < 1e-6
+        and abs(errors["bg"] - 1.0) < 1e-6
+        and abs(errors["all"] - 0.5**0.5) < 1e-6,
+        f"{errors}",
+    )
+
+    unet = _tiny_sdxl_unet()
+
+    def forward(x, t, **kwargs):
+        return unet(x.float(), t, **kwargs)
+
+    entered = []
+
+    @contextlib.contextmanager
+    def base_off():
+        entered.append(1)
+        yield
+
+    scheduler = make_scheduler()
+    capture = CrossAttentionCapture(unet, gain=1.5)
+    builder = SubjectMaskBuilder(7.0, 1.0, 0.0, gain=1.5)
+    cfg = argparse.Namespace(mask_gain=1.5, noise_bg_boost=1.5, noise_t_ramp=0.3)
+    latents = torch.randn(2, 4, 16, 16)
+    noise = torch.randn(2, 4, 16, 16)
+    t: Any = torch.tensor([300, 900])
+    check(
+        "the batch straddles the discrepancy gate",
+        int(t[0]) < DISCREPANCY_MAX_T <= int(t[1]),
+    )
+    text_emb = torch.randn(2, 5, 16)
+    content = torch.tensor([[0.0, 1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0, 0.0]])
+    added = {
+        "text_embeds": torch.randn(2, 8),
+        "time_ids": torch.tensor([[16.0, 16.0, 0.0, 0.0, 16.0, 16.0]]).repeat(2, 1),
+    }
+    processors = dict(unet.attn_processors)
+
+    def run(alpha, boost=1.5):
+        knobs = argparse.Namespace(**{**vars(cfg), "noise_bg_boost": boost})
+        return mask_and_noise(
+            forward,
+            base_off,
+            capture,
+            scheduler,
+            builder,
+            latents,
+            noise,
+            t,
+            text_emb,
+            added,
+            None,
+            content,
+            alpha,
+            1.0,
+            knobs,
+        )
+
+    noised = run(0.2)
+    check("the base pass runs once, inside base_off", len(entered) == 1)
+    check(
+        "the capture puts every attention processor back",
+        all(unet.attn_processors[k] is v for k, v in processors.items()),
+    )
+    check(
+        "the uniform input is the scheduler's own add_noise",
+        torch.equal(noised.uniform_noisy, scheduler.add_noise(latents, noise, t)),
+    )
+    check(
+        "the training input is add_noise with the returned noise scale",
+        torch.equal(
+            noised.noisy_latents,
+            scheduler.add_noise(latents, noise, t, noise_scale=noised.noise_scale),
+        ),
+    )
+    check(
+        "base_x0 inverts the base prediction on the uniform input",
+        torch.equal(
+            noised.base_x0,
+            scheduler.predict_x0(noised.uniform_noisy.float(), noised.base_pred, t),
+        ),
+    )
+    with torch.no_grad():
+        plain_pred = unet(
+            noised.uniform_noisy.half().float(),
+            t,
+            encoder_hidden_states=text_emb,
+            added_cond_kwargs=added,
+        ).sample
+    gap = (noised.base_pred - plain_pred).abs().max().item()
+    check("the captured base pass equals a plain forward", gap < 1e-4, f"{gap:.1e}")
+    rms = noised.noise_scale.pow(2).flatten(1).mean(1).sqrt()
+    check(
+        "the noise scale has per-sample RMS 1 and real contrast",
+        torch.allclose(rms, torch.ones(2), atol=1e-5)
+        and bool((noised.noise_scale.flatten(1).std(1) > 1e-3).all()),
+        f"rms {rms.tolist()}",
+    )
+    check("every stage is finite", all(bool(ok) for ok in noised.finite.values()))
+
+    unblended = run(0.0)
+    check(
+        "the discrepancy blends in below the gate only",
+        torch.equal(unblended.mask[1], noised.mask[1])
+        and not torch.equal(unblended.mask[0], noised.mask[0]),
+    )
+    flat = run(0.2, boost=1.0)
+    check(
+        "noise_bg_boost 1.0 makes the training input exactly the uniform one",
+        torch.allclose(flat.noise_scale, torch.ones_like(flat.noise_scale))
+        and torch.allclose(flat.noisy_latents, flat.uniform_noisy, atol=1e-6),
+    )
+
+
 def main() -> int:
     torch.manual_seed(0)
     random.seed(0)
@@ -4081,6 +4273,7 @@ def main() -> int:
     test_rl_reward()
     test_style_tether()
     test_probe()
+    test_timeline()
 
     print()
     if _failures:

@@ -223,8 +223,8 @@ def save_cache(cached: list, path: str) -> None:
     os.replace(partial, path)
 
 
-def load_cache(path: str) -> list:
-    return torch.load(path, weights_only=True)
+def load_cache(path: str, mmap: bool = False) -> list:
+    return torch.load(path, weights_only=True, mmap=mmap)
 
 
 def group_by_bucket(cached: list, min_size: int) -> dict:

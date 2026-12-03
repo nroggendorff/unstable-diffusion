@@ -3,6 +3,7 @@ import gc
 import math
 import os
 import random
+from dataclasses import dataclass
 
 import torch
 import bitsandbytes as bnb
@@ -171,6 +172,89 @@ def first_nonfinite(finite: dict) -> str:
     return "the LoRA forward"
 
 
+@dataclass
+class TrainingNoise:
+    uniform_noisy: torch.Tensor
+    base_pred: torch.Tensor
+    base_x0: torch.Tensor
+    mask: torch.Tensor
+    noise_scale: torch.Tensor
+    noisy_latents: torch.Tensor
+    finite: dict
+
+
+def mask_and_noise(
+    unet,
+    base_off,
+    capture: CrossAttentionCapture,
+    scheduler,
+    mask_builder: SubjectMaskBuilder,
+    latents: torch.Tensor,
+    noise: torch.Tensor,
+    t: torch.Tensor,
+    text_emb: torch.Tensor,
+    added_cond_kwargs: dict,
+    encoder_mask: torch.Tensor | None,
+    token_content: torch.Tensor,
+    alpha: float,
+    blur_sigma: float,
+    cfg: argparse.Namespace,
+) -> TrainingNoise:
+    spatial_size = (latents.shape[2], latents.shape[3])
+
+    with torch.no_grad():
+        uniform_noisy = scheduler.add_noise(latents, noise, t)
+
+        capture.set_context(token_content, spatial_size)
+        with capture, base_off():
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                base_pred = unet(
+                    uniform_noisy.to(dtype=torch.float16),
+                    t,
+                    encoder_hidden_states=text_emb,
+                    added_cond_kwargs=added_cond_kwargs,
+                    encoder_attention_mask=encoder_mask,
+                ).sample.float()
+
+            attn_mask = capture.build_mask(spatial_size)
+
+        base_x0 = scheduler.predict_x0(uniform_noisy.float(), base_pred, t)
+        raw_diff = compute_perceptual_discrepancy([base_x0], [latents])
+
+        gate = (t < DISCREPANCY_MAX_T).float().view(-1, 1, 1, 1)
+        mask = blend_masks(
+            attn_mask, raw_diff, spatial_size, alpha * gate, gain=cfg.mask_gain
+        )
+        finite = finite_stages(
+            base_pred=base_pred,
+            attn_mask=attn_mask,
+            discrepancy=torch.where(gate > 0, raw_diff, 0.0),
+            blended_mask=mask,
+        )
+        del attn_mask, raw_diff
+
+    mask = mask_builder.build_mask(mask, blur_sigma)
+
+    noise_scale = compute_spatial_noise_scale(
+        mask,
+        t.float() / 1000.0,
+        bg_boost=cfg.noise_bg_boost,
+        t_ramp=cfg.noise_t_ramp,
+    )
+    finite.update(finite_stages(noise_scale=noise_scale))
+    noisy_latents = scheduler.add_noise(latents, noise, t, noise_scale=noise_scale)
+
+    return TrainingNoise(
+        uniform_noisy=uniform_noisy,
+        base_pred=base_pred,
+        base_x0=base_x0,
+        mask=mask,
+        noise_scale=noise_scale,
+        noisy_latents=noisy_latents,
+        finite=finite,
+    )
+
+
 def train_segment(
     segment_name,
     scheduler,
@@ -237,7 +321,6 @@ def train_segment(
             pooled, time_ids = stack_added_cond(items, DEVICE)
 
             batch = latents.shape[0]
-            spatial_size = (latents.shape[2], latents.shape[3])
 
             text_emb, pooled, token_content = apply_conditioning_augmentation(
                 text_emb, pooled, token_content, empty_emb, empty_pooled, cfg
@@ -260,63 +343,34 @@ def train_segment(
                 t_low, t_high + 1, (batch,), device=DEVICE, dtype=torch.long
             )
 
-            with torch.no_grad():
-                uniform_noisy = scheduler.add_noise(latents, noise, t)
-
-                capture.set_context(token_content, spatial_size)
-                with capture, unet.disable_adapter():
-                    with torch.amp.autocast("cuda", dtype=torch.float16):
-                        base_pred = unet(
-                            uniform_noisy.to(dtype=torch.float16),
-                            t,
-                            encoder_hidden_states=text_emb,
-                            added_cond_kwargs=added_cond_kwargs,
-                            encoder_attention_mask=encoder_mask,
-                        ).sample.float()
-
-                    attn_mask = capture.build_mask(spatial_size)
-
-                denoised_latents = scheduler.predict_x0(
-                    uniform_noisy.float(), base_pred, t
-                )
-                raw_diff = compute_perceptual_discrepancy([denoised_latents], [latents])
-                del denoised_latents
-
-                gate = (t < DISCREPANCY_MAX_T).float().view(-1, 1, 1, 1)
-                mask = blend_masks(
-                    attn_mask, raw_diff, spatial_size, alpha * gate, gain=cfg.mask_gain
-                )
-                finite = finite_stages(
-                    base_pred=base_pred,
-                    attn_mask=attn_mask,
-                    discrepancy=torch.where(gate > 0, raw_diff, 0.0),
-                    blended_mask=mask,
-                )
-                del attn_mask, raw_diff
-
-            blur_sigma = mask_builder.blur_sigma_for_step(step, cfg.train_steps)
-            mask = mask_builder.build_mask(mask, blur_sigma)
-
-            noise_scale = compute_spatial_noise_scale(
-                mask,
-                t.float() / 1000.0,
-                bg_boost=cfg.noise_bg_boost,
-                t_ramp=cfg.noise_t_ramp,
+            noised = mask_and_noise(
+                unet,
+                unet.disable_adapter,
+                capture,
+                scheduler,
+                mask_builder,
+                latents,
+                noise,
+                t,
+                text_emb,
+                added_cond_kwargs,
+                encoder_mask,
+                token_content,
+                alpha,
+                mask_builder.blur_sigma_for_step(step, cfg.train_steps),
+                cfg,
             )
-            finite.update(finite_stages(noise_scale=noise_scale))
-            noisy_latents = scheduler.add_noise(
-                latents, noise, t, noise_scale=noise_scale
-            )
+            finite = noised.finite
 
             loss = compute_diffusion_loss(
                 unet,
-                noisy_latents,
+                noised.noisy_latents,
                 t,
                 text_emb,
                 noise,
                 added_cond_kwargs=added_cond_kwargs,
-                noise_scale=noise_scale,
-                mask=mask,
+                noise_scale=noised.noise_scale,
+                mask=noised.mask,
                 bg_weight=cfg.loss_bg_weight,
                 alphas_cumprod=scheduler.alphas_cumprod,
                 snr_gamma=cfg.snr_gamma,
@@ -334,7 +388,7 @@ def train_segment(
                 )
             accum_loss += loss_value
 
-            del noisy_latents, noise_scale, mask, base_pred, uniform_noisy
+            del noised
 
         if cfg.grad_clip_norm > 0.0:
             # pyrefly: ignore [missing-attribute]

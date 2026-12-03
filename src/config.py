@@ -15,7 +15,7 @@ def _bool(value) -> bool:
     return str(value).strip().lower() not in {"0", "false", "no", "off", ""}
 
 
-def get_config() -> argparse.Namespace:
+def get_config(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
 
     def add(name: str, type_, default):
@@ -64,7 +64,7 @@ def get_config() -> argparse.Namespace:
 
     parser.add_argument("--output_dir", type=str, default=default_output_dir())
 
-    cfg = parser.parse_args()
+    cfg = parser.parse_args(argv)
 
     cfg.segments = [s.strip() for s in cfg.segments.split(",") if s.strip()]
 
