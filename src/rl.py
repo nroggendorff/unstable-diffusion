@@ -469,6 +469,28 @@ def get_args() -> argparse.Namespace:
     return args
 
 
+class ParkedEncoders:
+    def __init__(self, encoders, device):
+        self.device = device
+        self.tensors = []
+        for encoder in encoders:
+            for tensor in [*encoder.parameters(), *encoder.buffers()]:
+                host = tensor.data.to("cpu")
+                self.tensors.append((tensor, host))
+                tensor.data = host
+        torch.cuda.empty_cache()
+
+    @contextlib.contextmanager
+    def on_device(self):
+        for tensor, host in self.tensors:
+            tensor.data = host.to(self.device)
+        try:
+            yield
+        finally:
+            for tensor, host in self.tensors:
+                tensor.data = host
+
+
 class QualityRL:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -547,12 +569,9 @@ class QualityRL:
         self.pipe = pipe
         self.encoders = [pipe.text_encoder, pipe.text_encoder_2]
         self.tokenizers = [pipe.tokenizer, pipe.tokenizer_2]
-        self.encode_device = DEVICE
-        if args.encoders_cpu:
-            for encoder in self.encoders:
-                encoder.to("cpu", torch.float32)
-            self.encode_device = "cpu"
-            torch.cuda.empty_cache()
+        self.parked = (
+            ParkedEncoders(self.encoders, DEVICE) if args.encoders_cpu else None
+        )
         self.scorer = ImageScorer(args.scorer, views=args.scorer_views).to(DEVICE)
         self.style = StyleStats().to(DEVICE) if args.style_tether_weight > 0.0 else None
 
@@ -582,15 +601,12 @@ class QualityRL:
         steps = self.timesteps.shape[0]
         width, height = scaled_bucket(self.rng.choice(BUCKETS), args.scale)
 
-        positive, pooled, negative, negative_pooled, chunk_mask = (
-            encode_for_sampling_masked(
-                prompts,
-                NEGATIVE_PROMPT,
-                self.encoders,
-                self.tokenizers,
-                self.encode_device,
+        with self.parked.on_device() if self.parked else contextlib.nullcontext():
+            positive, pooled, negative, negative_pooled, chunk_mask = (
+                encode_for_sampling_masked(
+                    prompts, NEGATIVE_PROMPT, self.encoders, self.tokenizers, DEVICE
+                )
             )
-        )
         positive, pooled = positive.to(DEVICE), pooled.to(DEVICE)
         negative, negative_pooled = negative.to(DEVICE), negative_pooled.to(DEVICE)
         if chunk_mask is not None:
