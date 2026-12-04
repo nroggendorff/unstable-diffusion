@@ -5,6 +5,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from diffusers import EulerDiscreteScheduler
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .encoding import rms_scaled_noise, HIDDEN_SPLIT
 from .model import EARLY_SEG, MID_SEG, NUM_INFERENCE_STEPS
@@ -318,6 +319,18 @@ def pg_embedder(space: str, device):
     return semantic_embedder(device) if space == "semantic" else _flat
 
 
+@contextlib.contextmanager
+def deterministic_grad():
+    cudnn = torch.backends.cudnn
+    saved = cudnn.deterministic, cudnn.benchmark
+    cudnn.deterministic, cudnn.benchmark = True, False
+    try:
+        with sdpa_kernel(SDPBackend.MATH):
+            yield
+    finally:
+        cudnn.deterministic, cudnn.benchmark = saved
+
+
 def repulsion(x0: torch.Tensor, grid: tuple[int, int], embed=_flat) -> torch.Tensor:
     batch, _, height, width = x0.shape
     none = torch.zeros(x0.shape, dtype=torch.float32, device=x0.device)
@@ -326,7 +339,7 @@ def repulsion(x0: torch.Tensor, grid: tuple[int, int], embed=_flat) -> torch.Ten
 
     coarse = F.adaptive_avg_pool2d(x0.detach().float(), grid)
     off_diagonal = ~torch.eye(batch, dtype=torch.bool, device=x0.device)
-    with torch.enable_grad():
+    with torch.enable_grad(), deterministic_grad():
         coarse.requires_grad_(True)
         features = embed(coarse).float().flatten(1)
         diff = features[:, None, :] - features[None, :, :]

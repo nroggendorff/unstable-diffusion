@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 from PIL import Image
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .cache import (
     BucketSampler,
@@ -92,6 +93,7 @@ from .loss import compute_diffusion_loss, min_snr_weight
 from .rl import (
     APP_DEFAULTS,
     SPACE_DEFAULTS,
+    SPACE_PRESETS,
     PRESETS,
     adapter_exposure,
     ceiling_penalty,
@@ -125,6 +127,7 @@ from .sampler import (
     adapter_weights,
     cond_noise_plan,
     density_correct,
+    deterministic_grad,
     early_weight,
     lied_timestep,
     nearest_other,
@@ -778,6 +781,17 @@ def test_sampler_parity():
     def ref_flat(coarse):
         return coarse.flatten(1)
 
+    @contextlib.contextmanager
+    def ref_deterministic_grad():
+        cudnn = torch.backends.cudnn
+        saved = cudnn.deterministic, cudnn.benchmark
+        cudnn.deterministic, cudnn.benchmark = True, False
+        try:
+            with sdpa_kernel(SDPBackend.MATH):
+                yield
+        finally:
+            cudnn.deterministic, cudnn.benchmark = saved
+
     def ref_repulsion(x0, grid, embed=ref_flat):
         batch, _, height, width = x0.shape
         none = torch.zeros(x0.shape, dtype=torch.float32, device=x0.device)
@@ -785,7 +799,7 @@ def test_sampler_parity():
             return none
         coarse = torch.nn.functional.adaptive_avg_pool2d(x0.detach().float(), grid)
         off_diagonal = ~torch.eye(batch, dtype=torch.bool, device=x0.device)
-        with torch.enable_grad():
+        with torch.enable_grad(), ref_deterministic_grad():
             coarse.requires_grad_(True)
             features = embed(coarse).float().flatten(1)
             diff = features[:, None, :] - features[None, :, :]
@@ -1405,6 +1419,41 @@ def test_particle_guidance():
     from diffusers import DDPMScheduler, EulerDiscreteScheduler
 
     print("\n--- sampler: particle guidance ---")
+    cudnn = torch.backends.cudnn
+    cuda = torch.backends.cuda
+    before = cudnn.deterministic, cudnn.benchmark, cuda.flash_sdp_enabled()
+    cudnn.benchmark = True
+    seen = []
+
+    def spy(coarse):
+        seen.append(
+            (
+                cudnn.deterministic,
+                cudnn.benchmark,
+                cuda.flash_sdp_enabled(),
+                cuda.mem_efficient_sdp_enabled(),
+                cuda.math_sdp_enabled(),
+            )
+        )
+        return coarse.flatten(1)
+
+    repulsion(torch.randn(3, 4, 16, 16), (2, 2), spy)
+    raised = False
+    try:
+        with deterministic_grad():
+            raise RuntimeError
+    except RuntimeError:
+        raised = True
+    after = cudnn.deterministic, cudnn.benchmark, cuda.flash_sdp_enabled()
+    cudnn.benchmark = before[1]
+    check(
+        "the repulsion gradient runs with deterministic cuDNN and math attention, "
+        "and every flag comes back after it, even after an exception",
+        seen == [(True, False, False, False, True)]
+        and raised
+        and after == (before[0], True, before[2]),
+        f"inside {seen}, after {after}",
+    )
     torch.manual_seed(0)
     pool = torch.nn.functional.adaptive_avg_pool2d
     x0 = torch.randn(5, 4, 32, 48)
@@ -3114,6 +3163,29 @@ def test_chain_app_knobs():
         and 0.55 < share(lambda s: s["pg_space"] == "semantic") < 0.65,
         f"prompt noise off {share(lambda s: s['cond_sigma'] == 0.0):.2f}, "
         f"TokenRepel off {share(lambda s: s['tr_delta'] == 0.0):.2f}",
+    )
+
+    rng, other = random.Random(0), random.Random(0)
+    picks = [draw_settings(rng, 0.0, "presets") for _ in range(6000)]
+    counts = {
+        name: sum(1 for s in picks if s["preset"] == name) for name in SPACE_PRESETS
+    }
+    check(
+        "preset settings draw a named preset whole, uniformly, with the negative on",
+        all(
+            {k: v for k, v in s.items() if k != "preset"} == SPACE_PRESETS[s["preset"]]
+            for s in picks
+        )
+        and all(
+            set(p) == set(SPACE_DEFAULTS) and p["negative"]
+            for p in SPACE_PRESETS.values()
+        )
+        and SPACE_PRESETS["sane"] == SPACE_DEFAULTS
+        and all(
+            abs(c / len(picks) - 1 / len(SPACE_PRESETS)) < 0.02 for c in counts.values()
+        )
+        and picks[:50] == [draw_settings(other, 1.0, "presets") for _ in range(50)],
+        f"counts {counts}",
     )
 
 

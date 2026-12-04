@@ -216,6 +216,27 @@ SPACE_DEFAULTS = dict(
     negative=True,
 )
 
+SPACE_PRESETS = {
+    "plain bagel": {
+        **SPACE_DEFAULTS,
+        "alpha": 0.0,
+        "sigma": 0.0,
+        "pg_strength": 0.0,
+        "tr_delta": 0.0,
+    },
+    "everything bagel": {**SPACE_DEFAULTS, "strength": 0.3},
+    "sane": dict(SPACE_DEFAULTS),
+    "sensitive film": {**SPACE_DEFAULTS, "gamma": 0.6},
+    "pop album cover": {**SPACE_DEFAULTS, "latent_lf": 1.5},
+    "hyperpop album cover": {
+        **SPACE_DEFAULTS,
+        "sigma": 0.5,
+        "sigma_cutover": 0.7,
+        "pg_strength": 1.2,
+        "tr_delta": 28.0,
+    },
+}
+
 
 def near(rng: random.Random, centre: float, sd: float, lo: float, hi: float) -> float:
     for _ in range(64):
@@ -250,6 +271,9 @@ def space_settings(rng: random.Random) -> dict:
 
 
 def draw_settings(rng: random.Random, preset_prob: float, mode: str = "rl") -> dict:
+    if mode == "presets":
+        name = rng.choice(sorted(SPACE_PRESETS))
+        return {**SPACE_PRESETS[name], "preset": name}
     if rng.random() < preset_prob:
         return {**APP_DEFAULTS, **rng.choice(PRESETS)}
     if mode == "app":
@@ -408,7 +432,9 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--preset_prob", type=float, default=0.5)
-    parser.add_argument("--settings", choices=["rl", "app", "space"], default="rl")
+    parser.add_argument(
+        "--settings", choices=["rl", "app", "space", "presets"], default="rl"
+    )
     parser.add_argument("--candidates", type=int, default=1)
     parser.add_argument("--compile", type=int, default=0)
     parser.add_argument("--encoders_cpu", type=int, default=0)
@@ -455,8 +481,8 @@ def get_args() -> argparse.Namespace:
         parser.error("--candidates must divide --batch")
     if args.settings != "rl" and args.candidates != args.batch:
         parser.error(
-            "the app's repulsion knobs act on the whole batch, so --settings app "
-            "needs --candidates equal to --batch"
+            "the app's repulsion knobs act on the whole batch, so --settings "
+            f"{args.settings} needs --candidates equal to --batch"
         )
     style_calibrates = not args.style_frame or args.style_tether_pct is not None
     if (
