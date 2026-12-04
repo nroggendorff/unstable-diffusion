@@ -691,6 +691,7 @@ def anchor_generate(
     offset: float = 0.0,
     gamma: float = 1.0,
     latent_lf: float = 1.0,
+    prior_strength: float = NOISE_LF_STRENGTH,
     cond_sigma: float = 0.0,
     cond_lo: float = COND_LO,
     cond_hi: float = COND_HI,
@@ -766,6 +767,7 @@ def anchor_generate(
         pipe.unet.dtype,
         init_sigma=float(pipe.scheduler.init_noise_sigma),
         lf=latent_lf,
+        strength=prior_strength,
     )
 
     start_anchor, start_anchor_pooled = anchor_at(0)

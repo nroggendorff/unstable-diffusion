@@ -41,6 +41,7 @@ def get_config(argv: list[str] | None = None) -> argparse.Namespace:
     add("noise_bg_boost", float, 1.5)
     add("noise_t_ramp", float, 0.3)
     add("noise_lf_strength", float, NOISE_LF_STRENGTH)
+    add("base_adapter", str, "")
 
     add("loss_bg_weight", float, 0.25)
     add("snr_gamma", float, 5.0)

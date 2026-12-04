@@ -9,6 +9,7 @@ from diffusers import (
     UNet2DConditionModel,
 )
 from peft import LoraConfig
+from safetensors.torch import load_file
 
 MODEL_ID = "glides/illustriousxl"
 VAE_ID = "madebyollin/sdxl-vae-fp16-fix"
@@ -98,27 +99,59 @@ def load_vae(device=DEVICE):
     return vae
 
 
-def load_unet():
+@torch.no_grad()
+def fuse_lora(unet, path: str) -> int:
+    state = load_file(path)
+    pairs: dict[str, dict[str, torch.Tensor]] = {}
+    for key, value in state.items():
+        name = key.removeprefix("unet.")
+        for part in ("lora_A", "lora_B"):
+            suffix = f".{part}.weight"
+            if name.endswith(suffix):
+                pairs.setdefault(name.removesuffix(suffix), {})[part] = value
+                break
+        else:
+            raise ValueError(f"{path} holds a key that is not a LoRA weight: {key}")
+    modules = dict(unet.named_modules())
+    for name, pair in pairs.items():
+        if set(pair) != {"lora_A", "lora_B"}:
+            raise ValueError(f"{path} has only {sorted(pair)} for {name}")
+        if name not in modules:
+            raise ValueError(f"{path} names {name}, which the UNet does not have")
+        weight = modules[name].weight
+        delta = pair["lora_B"].to(weight.device, torch.float32) @ pair["lora_A"].to(
+            weight.device, torch.float32
+        )
+        weight.copy_((weight.float() + delta).to(weight.dtype))
+    return len(pairs)
+
+
+def load_unet(base_adapter: str = ""):
     # pyrefly: ignore [missing-attribute]
-    return UNet2DConditionModel.from_pretrained(
+    unet = UNet2DConditionModel.from_pretrained(
         MODEL_ID, subfolder="unet", torch_dtype=torch.float16
     )
+    if base_adapter:
+        print(f"Fused {fuse_lora(unet, base_adapter)} modules of {base_adapter}")
+    return unet
 
 
-def load_pipeline(device=DEVICE):
+def load_pipeline(device=DEVICE, base_adapter: str = ""):
     # pyrefly: ignore [missing-attribute]
     pipe = StableDiffusionXLPipeline.from_pretrained(
         MODEL_ID,
         torch_dtype=torch.float16,
         add_watermarker=False,
     ).to(device)
+    if base_adapter:
+        print(f"Fused {fuse_lora(pipe.unet, base_adapter)} modules of {base_adapter}")
 
     pipe.vae = load_vae(device)
     return pipe
 
 
-def load_model():
-    pipe = load_pipeline()
+def load_model(base_adapter: str = ""):
+    pipe = load_pipeline(base_adapter=base_adapter)
 
     text_encoders = [
         pipe.text_encoder.to(dtype=torch.float16),

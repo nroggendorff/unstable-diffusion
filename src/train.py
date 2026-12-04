@@ -269,7 +269,7 @@ def train_segment(
 
     unet = get_peft_model(
         # pyrefly: ignore [bad-argument-type]
-        load_unet(),
+        load_unet(cfg.base_adapter),
         get_lora_config(cfg.lora_rank, cfg.lora_alpha, cfg.lora_targets),
     )
     wrapped = sum(1 for name, _ in unet.named_parameters() if "lora_A" in name)
@@ -505,6 +505,7 @@ def train(cfg: argparse.Namespace):
         f"lora_alpha={cfg.lora_alpha}, lora_targets={cfg.lora_targets}, "
         f"bg_boost={cfg.noise_bg_boost}, "
         f"lf_strength={cfg.noise_lf_strength}, "
+        f"base_adapter={cfg.base_adapter or None}, "
         f"snr_gamma={cfg.snr_gamma}, cond_partial={cfg.cond_partial_prob}, "
         f"mask_gain={cfg.mask_gain}, "
         f"caption_subset={cfg.caption_subset_prob}/{cfg.caption_subset_min}, "

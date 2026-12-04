@@ -15,6 +15,7 @@ from .encoding import encode_for_sampling
 from .features import SPACES, FeatureSpaces, project, style_vectors
 from .inference import ADAPTER_BASE_PATH, load_pipe, make_two_row_grid
 from .model import NUM_INFERENCE_STEPS
+from .scheduler import NOISE_LF_STRENGTH
 from .sampler import (
     COND_HI,
     COND_LO,
@@ -114,6 +115,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--offset", type=float, default=0.0)
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--latent_lf", type=float, default=1.0)
+    parser.add_argument("--prior_strength", type=float, default=NOISE_LF_STRENGTH)
+    parser.add_argument("--base_adapter", type=str, default="")
     parser.add_argument("--cond_sigma", type=float, default=0.0)
     parser.add_argument("--cond_lo", type=float, default=COND_LO)
     parser.add_argument("--cond_hi", type=float, default=COND_HI)
@@ -537,7 +540,7 @@ def main():
     os.makedirs(sheet_dir, exist_ok=True)
 
     print("Loading pipeline...")
-    pipe = load_pipe(args.adapter_path)
+    pipe = load_pipe(args.adapter_path, base_adapter=args.base_adapter)
 
     clip = CLIPModel.from_pretrained(CLIP_ID).to(device).eval()
     processor = CLIPProcessor.from_pretrained(CLIP_ID)
@@ -561,6 +564,7 @@ def main():
         cutover=args.cutover,
         sigma_cutover=args.sigma_cutover,
         latent_lf=args.latent_lf,
+        prior_strength=args.prior_strength,
     )
 
     black = {"basin": 0, "lora": 0, "base": 0}

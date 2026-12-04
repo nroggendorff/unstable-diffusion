@@ -16,6 +16,7 @@ from .sampler import (
     prior_latents,
     step_adapters,
 )
+from .scheduler import NOISE_LF_STRENGTH
 
 ADAPTER_BASE_PATH = "./creative-lora"
 
@@ -41,8 +42,8 @@ def zero_adapter(unet, adapter_name: str) -> int:
     return count
 
 
-def load_pipe(adapter_path: str = ADAPTER_BASE_PATH):
-    pipe = load_pipeline()
+def load_pipe(adapter_path: str = ADAPTER_BASE_PATH, base_adapter: str = ""):
+    pipe = load_pipeline(base_adapter=base_adapter)
 
     pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)
 
@@ -87,7 +88,16 @@ def _encode_for_pipe(pipe, prompt):
     )
 
 
-def _prior(pipe, generators, batch, width, height, num_inference_steps, latent_lf):
+def _prior(
+    pipe,
+    generators,
+    batch,
+    width,
+    height,
+    num_inference_steps,
+    latent_lf,
+    prior_strength=NOISE_LF_STRENGTH,
+):
     pipe.scheduler.set_timesteps(num_inference_steps, device=pipe.unet.device)
     scale = pipe.vae_scale_factor
     return prior_latents(
@@ -97,6 +107,7 @@ def _prior(pipe, generators, batch, width, height, num_inference_steps, latent_l
         pipe.unet.dtype,
         init_sigma=float(pipe.scheduler.init_noise_sigma),
         lf=latent_lf,
+        strength=prior_strength,
     )
 
 
@@ -141,6 +152,7 @@ def infer_batch(
     width=832,
     height=1216,
     latent_lf=1.0,
+    prior_strength=NOISE_LF_STRENGTH,
 ):
     text_emb, text_pooled, neg_emb, neg_pooled = _encode_for_pipe(pipe, prompt)
 
@@ -155,7 +167,14 @@ def infer_batch(
     seeds = [seed + i for i in range(batch_size)]
     generators = [torch.Generator(device="cuda").manual_seed(s) for s in seeds]
     latents = _prior(
-        pipe, generators, batch_size, width, height, num_inference_steps, latent_lf
+        pipe,
+        generators,
+        batch_size,
+        width,
+        height,
+        num_inference_steps,
+        latent_lf,
+        prior_strength,
     )
 
     return pipe(
@@ -187,6 +206,7 @@ def infer_with_evolution(
     width=832,
     height=1216,
     latent_lf=1.0,
+    prior_strength=NOISE_LF_STRENGTH,
 ):
     text_emb, text_pooled, neg_emb, neg_pooled = _encode_for_pipe(pipe, prompt)
 
@@ -204,7 +224,14 @@ def infer_with_evolution(
     # pyrefly: ignore [bad-argument-type]
     generator = torch.Generator(device="cuda").manual_seed(seed)
     latents = _prior(
-        pipe, [generator], 1, width, height, num_inference_steps, latent_lf
+        pipe,
+        [generator],
+        1,
+        width,
+        height,
+        num_inference_steps,
+        latent_lf,
+        prior_strength,
     )
 
     result = pipe(
@@ -273,10 +300,12 @@ def main():
     parser.add_argument("--width", type=int, default=832)
     parser.add_argument("--height", type=int, default=1216)
     parser.add_argument("--latent_lf", type=float, default=1.0)
+    parser.add_argument("--prior_strength", type=float, default=NOISE_LF_STRENGTH)
+    parser.add_argument("--base_adapter", type=str, default="")
     args = parser.parse_args()
 
     print("Loading model...")
-    pipe = load_pipe()
+    pipe = load_pipe(base_adapter=args.base_adapter)
 
     print(f"Generating: {args.prompt}")
 
@@ -286,6 +315,7 @@ def main():
         width=args.width,
         height=args.height,
         latent_lf=args.latent_lf,
+        prior_strength=args.prior_strength,
     )
 
     lora_final, lora_frames = infer_with_evolution(

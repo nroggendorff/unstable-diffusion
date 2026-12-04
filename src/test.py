@@ -66,6 +66,7 @@ from .model import (
     EARLY_SEG,
     NUM_INFERENCE_STEPS,
     SEGMENT_TIMESTEP_RANGES,
+    fuse_lora,
     get_lora_config,
 )
 from .curate import basin_radius, select
@@ -1239,6 +1240,12 @@ def test_base_reuse():
         "first_prompts returns a record unchanged at or past its own length",
         first_prompts(stored, 2) is stored and first_prompts(stored, 5) is stored,
     )
+    try:
+        reusable_base(prior, dict(args, base_adapter="fix.safetensors"), prompts, seeds)
+        fused_refused = False
+    except ValueError:
+        fused_refused = True
+    check("a prior made on another base (fused adapter) is refused", fused_refused)
     check(
         "a prior that predates a flag pairs with that flag's default",
         reusable_base(prior, dict(args, latent_lf=1.0), prompts, seeds) is prior,
@@ -1654,6 +1661,84 @@ def test_lora_resume():
             except (ValueError, FileNotFoundError):
                 raised = True
             check(f"resume check rejects {bad or 'a missing segment'}", raised)
+
+
+def test_fuse_lora():
+    print("\n--- model: fusing a base adapter into the UNet ---")
+    import copy
+
+    from peft import get_peft_model
+    from safetensors.torch import load_file, save_file
+
+    torch.manual_seed(5)
+    base = _tiny_sdxl_unet()
+    fused = copy.deepcopy(base)
+    plain = copy.deepcopy(base)
+    adapted: Any = get_peft_model(base, get_lora_config(2, 2))
+    with torch.no_grad():
+        for name, param in adapted.named_parameters():
+            if "lora_" in name:
+                param.copy_(0.3 * torch.randn_like(param))
+
+    latents = torch.randn(2, 4, 16, 16)
+    kwargs = dict(
+        encoder_hidden_states=torch.randn(2, 5, 16),
+        added_cond_kwargs={
+            "text_embeds": torch.randn(2, 8),
+            "time_ids": torch.tensor([[16.0, 16.0, 0.0, 0.0, 16.0, 16.0]] * 2),
+        },
+        return_dict=False,
+    )
+    t = torch.tensor(500.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        save_lora(adapted, tmp, "all")
+        path = os.path.join(tmp, "all.safetensors")
+        count = fuse_lora(fused, path)
+        want = adapted(latents, t, **kwargs)[0]
+        got = fused(latents, t, **kwargs)[0]
+        before = plain(latents, t, **kwargs)[0]
+        gap = (got - want).abs().max().item()
+        moved = (want - before).abs().max().item()
+        check(
+            "the fused UNet equals the PEFT adapter's output",
+            gap < 1e-5 * max(moved, 1.0) and moved > 1e-3,
+            f"gap {gap:.2e}, adapter effect {moved:.2e}",
+        )
+        wrapped = sum(1 for n, _ in adapted.named_parameters() if "lora_A" in n)
+        check("every adapted module is fused", count == wrapped, f"{count}/{wrapped}")
+        check(
+            "fusing adds no modules or parameters",
+            sum(p.numel() for p in fused.parameters())
+            == sum(p.numel() for p in plain.parameters()),
+        )
+
+        state = {k: v.clone() for k, v in load_file(path).items()}
+        bad = os.path.join(tmp, "bad.safetensors")
+        refused = []
+        for label, broken in (
+            ("a non-LoRA key", {**state, "unet.conv_in.weight": torch.zeros(1)}),
+            (
+                "an unknown module",
+                {
+                    "unet.nowhere.to_q.lora_A.weight": torch.zeros(2, 4),
+                    "unet.nowhere.to_q.lora_B.weight": torch.zeros(4, 2),
+                },
+            ),
+            (
+                "a half pair",
+                {k: v for k, v in state.items() if not k.endswith("lora_B.weight")},
+            ),
+        ):
+            save_file(broken, bad)
+            try:
+                fuse_lora(copy.deepcopy(plain), bad)
+            except ValueError:
+                refused.append(label)
+        check(
+            "a file with a non-LoRA key, an unknown module or a half pair is refused",
+            len(refused) == 3,
+            str(refused),
+        )
 
 
 def test_optim_resume():
@@ -2268,6 +2353,35 @@ def test_noise_prior_match():
         "deviation gain at the 30-step start sigma",
         abs(prior_deviation(INIT_SIGMA) - 1.272) < 0.01,
         f"{prior_deviation(INIT_SIGMA):.3f}",
+    )
+
+    strong = 4.0
+    training = data + sigma * lowfreq_noise(torch.zeros(shape), strong)
+    inference = INIT_SIGMA * prior_latents(
+        shape,
+        [torch.Generator().manual_seed(500 + i) for i in range(shape[0])],
+        "cpu",
+        torch.float32,
+        init_sigma=INIT_SIGMA,
+        strength=strong,
+    )
+    var_ratio = (
+        inference.mean(dim=(2, 3)).var(0) / training.mean(dim=(2, 3)).var(0)
+    ).tolist()
+    check(
+        f"at prior strength {strong:g} the DC spreads still match",
+        all(0.7 < r < 1.4 for r in var_ratio),
+        f"ratios {[round(r, 2) for r in var_ratio]}",
+    )
+    check(
+        f"prior strength {strong:g} widens the start's DC spread over strength 1",
+        all(
+            v > 1.3 * w
+            for v, w in zip(
+                inference.mean(dim=(2, 3)).var(0).tolist(),
+                dc_infer.var(0).tolist(),
+            )
+        ),
     )
 
 
@@ -4326,6 +4440,7 @@ def main() -> int:
     test_base_reuse()
     test_segment_plan()
     test_lora_resume()
+    test_fuse_lora()
     test_optim_resume()
     test_lora_targets()
     test_latent_cache_persistence()
