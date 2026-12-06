@@ -49,6 +49,7 @@ from .sampler import (
     pg_embedder,
     prior_latents,
 )
+from .scheduler import NOISE_LF_STRENGTH
 from .scorer import ImageScorer
 
 REFERENCE_ADAPTERS = [f"{segment}_ref" for segment in ALL_SEGMENTS]
@@ -418,6 +419,8 @@ def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter_path", type=str, default=ADAPTER_BASE_PATH)
     parser.add_argument("--fresh", type=int, default=0)
+    parser.add_argument("--base_adapter", type=str, default="")
+    parser.add_argument("--prior_strength", type=float, default=NOISE_LF_STRENGTH)
     parser.add_argument("--resume_dir", type=str, default="")
     parser.add_argument("--resume_step", type=int, default=0)
     parser.add_argument("--lora_rank", type=int, default=LORA_RANK)
@@ -534,7 +537,7 @@ class QualityRL:
         self.style_tolerance = args.style_tether_tolerance
 
         if args.fresh:
-            pipe = load_pipeline()
+            pipe = load_pipeline(base_adapter=args.base_adapter)
             pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)
             for segment in ALL_SEGMENTS:
                 pipe.unet.add_adapter(
@@ -547,7 +550,9 @@ class QualityRL:
                 "the tether reference is the base model"
             )
         else:
-            pipe = load_pipe(args.resume_dir or args.adapter_path)
+            pipe = load_pipe(
+                args.resume_dir or args.adapter_path, base_adapter=args.base_adapter
+            )
             self.reference_adapters = REFERENCE_ADAPTERS
             if (
                 args.tether_weight > 0.0
@@ -680,6 +685,7 @@ class QualityRL:
             torch.float32,
             init_sigma=self.init_sigma,
             lf=settings["latent_lf"],
+            strength=self.args.prior_strength,
         )
 
         offset, gamma = settings["offset"], settings["gamma"]
