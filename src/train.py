@@ -63,6 +63,16 @@ SEGMENTS = ["early", "mid", "late"]
 TIMESTEP_RANGES = {**SEGMENT_TIMESTEP_RANGES, SINGLE_ADAPTER: SINGLE_ADAPTER_RANGE}
 
 DISCREPANCY_MAX_T = 600
+SEGMENT_SEED_STRIDE = 1009
+RESUME_SEED_STRIDE = 7919
+
+
+def seed_run(seed: int, segment: int, step: int = 0) -> None:
+    if seed < 0:
+        return
+    value = seed + SEGMENT_SEED_STRIDE * segment + RESUME_SEED_STRIDE * step
+    random.seed(value)
+    torch.manual_seed(value)
 
 
 def segment_plan(segments: list[str], refresh: bool) -> list[tuple[int, str, int]]:
@@ -506,6 +516,7 @@ def train(cfg: argparse.Namespace):
         f"bg_boost={cfg.noise_bg_boost}, "
         f"lf_strength={cfg.noise_lf_strength}, "
         f"base_adapter={cfg.base_adapter or None}, "
+        f"seed={cfg.seed}, "
         f"snr_gamma={cfg.snr_gamma}, cond_partial={cfg.cond_partial_prob}, "
         f"mask_gain={cfg.mask_gain}, "
         f"caption_subset={cfg.caption_subset_prob}/{cfg.caption_subset_min}, "
@@ -540,6 +551,7 @@ def train(cfg: argparse.Namespace):
 
     if cfg.cache_only:
         for cache_seed in dict.fromkeys(seed for _, _, seed in plan):
+            seed_run(cfg.seed, cache_seed)
             build_sampler(
                 vae,
                 text_encoders,
@@ -553,11 +565,12 @@ def train(cfg: argparse.Namespace):
         return
 
     built = None
-    for _, segment_name, cache_seed in plan:
+    for index, segment_name, cache_seed in plan:
         if built is None or built[0] != cache_seed:
             built = sampler = None
             gc.collect()
             torch.cuda.empty_cache()
+            seed_run(cfg.seed, cache_seed, cfg.resume_step)
             built = (
                 cache_seed,
                 *build_sampler(
@@ -572,6 +585,7 @@ def train(cfg: argparse.Namespace):
             )
         _, sampler, empty_emb, empty_pooled = built
 
+        seed_run(cfg.seed, index, cfg.resume_step)
         unet = train_segment(
             segment_name=segment_name,
             scheduler=scheduler,

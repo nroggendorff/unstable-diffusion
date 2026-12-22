@@ -55,6 +55,7 @@ def get_config(argv: list[str] | None = None) -> argparse.Namespace:
 
     add("refresh_cache_per_segment", _bool, True)
     add("segments", str, "early,mid,late")
+    add("seed", int, 0)
     add("cache_dir", str, "")
     add("cache_only", _bool, False)
     add("cache_file", str, "")

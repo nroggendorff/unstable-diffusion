@@ -163,6 +163,7 @@ from .train import (
     finite_stages,
     first_nonfinite,
     mask_and_noise,
+    seed_run,
     segment_plan,
     TIMESTEP_RANGES,
 )
@@ -342,6 +343,29 @@ def test_lowfreq_noise(scheduler):
         "the measured constants cover every SDXL latent channel",
         len(LATENT_MEAN) == len(LATENT_DC_STD) == 4,
     )
+
+
+def test_seed_run():
+    print("\n--- train: seeding ---")
+    python_state, torch_state = random.getstate(), torch.get_rng_state()
+
+    def draw(*args):
+        seed_run(*args)
+        return random.random(), torch.randn(4).tolist()
+
+    check("one seed replays one run", draw(5, 1) == draw(5, 1))
+    check(
+        "segments, resumes and seeds draw differently",
+        len({str(draw(*a)) for a in ((5, 0), (5, 1), (5, 0, 250), (6, 0))}) == 4,
+    )
+    before = torch.get_rng_state()
+    seed_run(-1, 0)
+    check(
+        "a negative seed leaves the generators alone",
+        torch.equal(before, torch.get_rng_state()),
+    )
+    random.setstate(python_state)
+    torch.set_rng_state(torch_state)
 
 
 def test_min_snr(scheduler):
@@ -4263,6 +4287,7 @@ def main() -> int:
 
     test_lowfreq_noise(scheduler)
     test_noise_prior_match()
+    test_seed_run()
     test_dual_encoder_encoding()
     test_capture_mask()
     test_nan_guards()
