@@ -26,7 +26,6 @@ from .chain import (
     AdapterSwitch,
     ChainGuide,
     ChainRepel,
-    Teacher,
     _unet_eps,
     active_adapters,
     install_repel,
@@ -97,19 +96,14 @@ from .rl import (
     SPACE_PRESETS,
     PRESETS,
     adapter_exposure,
-    ceiling_penalty,
     clip_by_exposure,
     composed_prompt,
     decode_pixels,
     draw_settings,
-    fit_style_frame,
     floor_penalty,
-    load_style_frame,
     random_settings,
     scaled_bucket,
-    style_gap,
     term_latent_grads,
-    unit_range,
 )
 from .sampler import (
     ALL_SEGMENTS,
@@ -2802,95 +2796,6 @@ def test_chain_blend_weights():
     )
 
 
-def test_chain_teacher():
-    print("\n--- chain: the per-step teacher reads the student's latent ---")
-    steps = NUM_INFERENCE_STEPS
-    sigmas = torch.linspace(10.0, 0.0, steps + 1)
-    timesteps = torch.linspace(958.0, 1.0, steps)
-    embeds = torch.randn(2, 5, 16)
-    pooled = torch.randn(2, 12)
-
-    def anchor_at(index):  # noqa: ARG001
-        return embeds, pooled
-
-    def guidance(index):  # noqa: ARG001
-        return 5.0
-
-    def run(window, teacher):
-        torch.manual_seed(0)
-        unet = _BlendUNet()
-        out = rollout_chain(
-            _blend_pipe(unet),
-            10.05,
-            sigmas,
-            timesteps,
-            torch.randn(2, 4, 8, 8),
-            embeds,
-            pooled,
-            torch.zeros(4, 6),
-            anchor_at,
-            guidance,
-            1.0,
-            True,
-            window,
-            0.0,
-            teacher=teacher,
-        )
-        return out, unet
-
-    def blend(index):
-        if index == steps - 1:
-            return {}
-        return dict(zip(*active_adapters(ALL_SEGMENTS, adapter_weights(index, 1.0))))
-
-    window = set(range(EARLY_SEG - 3, EARLY_SEG + 2))
-    plain, _ = run(window, None)
-    teacher = Teacher(ALL_SEGMENTS, False, anchor_at, guidance)
-    out, unet = run(window, teacher)
-    check(
-        "one loss per grad step, one value per sample",
-        len(teacher.losses) == len(window)
-        and all(loss.shape == (2,) for loss in teacher.losses),
-        f"{len(teacher.losses)} losses for a {len(window)}-step window",
-    )
-    check(
-        "the teacher does not change the rollout",
-        torch.equal(out.detach(), plain.detach()),
-    )
-    forward = []
-    for index in range(steps):
-        forward.append(blend(index))
-        if index in window:
-            forward.append({})
-    check(
-        "each policy step re-applies its own blend after a teacher call",
-        unet.seen[: len(forward)] == forward,
-    )
-    check(
-        "a LoRA-off teacher disagrees with a LoRA-on student",
-        all(float(loss.min()) > 0.0 for loss in teacher.losses),
-    )
-    torch.stack(teacher.losses).mean().backward()
-    early, late = unet.lora["early"].grad, unet.lora["late"].grad
-    check(
-        "the distillation loss reaches the window's adapters and no others",
-        early is not None and float(early.abs().sum()) > 0.0 and late is None,
-    )
-    check(
-        "the backward recompute sees the policy blend, never the teacher's",
-        unet.seen[len(forward) :]
-        == [blend(index) for index in sorted(window, reverse=True)],
-        str(unet.seen[len(forward) :]),
-    )
-
-    same = Teacher(ALL_SEGMENTS, True, anchor_at, guidance)
-    run(window, same)
-    check(
-        "a teacher identical to the student gives zero loss",
-        all(float(loss.abs().max()) == 0.0 for loss in same.losses),
-    )
-
-
 class _RecordingUNet(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2979,14 +2884,10 @@ def test_chain_app_knobs():
     positive_at = cond_noise_plan(embeds, pooled, [3, 5], steps, 0.5, COND_LO, COND_HI)
     torch.manual_seed(0)
     recorder = _RecordingUNet()
-    teacher = Teacher(ALL_SEGMENTS, False, anchor_at, guidance)
-    window = {1, 2}
-    chain(recorder, window, positive_at=positive_at, teacher=teacher)
-    order = [
-        i for index in range(steps) for i in [index] * (2 if index in window else 1)
-    ]
+    chain(recorder, {1, 2}, positive_at=positive_at)
+    order = list(range(steps))
     check(
-        "with prompt noise every UNet call, teacher included, sees its step's positive",
+        "with prompt noise every UNet call sees its step's positive",
         len(recorder.embeds) == len(order)
         and all(
             torch.equal(seen[2:], positive_at(index)[0])
@@ -3212,7 +3113,12 @@ def test_chain_app_knobs():
         old = dict(b.choice(PRESETS)) if b.random() < 0.5 else random_settings(b)
         same = same and {k: new[k] for k in old} == old
         same = same and all(new[k] == v for k, v in APP_DEFAULTS.items())
-    check("the default RL settings stream is unchanged, with the app knobs off", same)
+        same = same and new["negative"] is True
+    check(
+        "the default RL settings stream is unchanged, the app knobs off and the "
+        "negative on",
+        same,
+    )
 
     rng = random.Random(0)
     near_draws = [draw_settings(rng, 0.0, "space") for _ in range(4000)]
@@ -3465,6 +3371,18 @@ def test_rl_reward():
     check(
         "a square image is a single view",
         square_views(torch.randn(2, 3, 300, 300)).shape[1] == 1,
+    )
+
+    latents = torch.randn(2, 4, requires_grad=True)
+    terms = dict(
+        double=(2 * latents).sum(-1),
+        frozen=torch.ones(2),
+    )
+    norms = term_latent_grads(terms, latents)
+    check(
+        "term gradients are measured at the latent, skipping terms without one",
+        set(norms) == {"double"} and abs((norms["double"] or 0.0) - 8**0.5) < 1e-5,
+        str(norms),
     )
 
 
@@ -3915,8 +3833,8 @@ def test_token_repel():
     )
 
 
-def test_style_tether():
-    print("\n--- RL: style tether ---")
+def test_vgg_stats():
+    print("\n--- features: VGG style stats ---")
     torch.manual_seed(31)
     layers: list[torch.nn.Module] = []
     channels, widths = 3, []
@@ -3931,8 +3849,8 @@ def test_style_tether():
         if index in VGG_LAYERS:
             widths.append(channels)
     vgg = torch.nn.Sequential(*layers).requires_grad_(False)
-    pixels = (torch.rand(2, 3, 96, 64) * 2 - 1).requires_grad_(True)
-    stats = vgg_stats(vgg, unit_range(pixels))
+    pixels = torch.rand(2, 3, 96, 64).requires_grad_(True)
+    stats = vgg_stats(vgg, pixels)
     check(
         "VGG style stats are a mean and a std per channel at each tapped layer",
         tuple(stats.shape) == (2, 2 * sum(widths)),
@@ -3944,76 +3862,6 @@ def test_style_tether():
     check(
         "the style stats do not detach: gradient reaches the pixels",
         float(stats_grad[0].abs().sum()) > 0 and float(stats_grad[1].abs().sum()) == 0,
-    )
-
-    dim = sum(VGG_BLOCKS)
-    units = torch.rand(dim) * 100 + 0.01
-    offsets = torch.randn(dim) * 50
-    pool = torch.randn(64, dim) * units + offsets
-    centre, scale = fit_style_frame(pool)
-    policy, reference = pool[:32], pool[32:]
-    gap = style_gap(policy, reference, centre, scale)
-    rescale = torch.rand(dim) * 10 + 0.1
-    shift = torch.randn(dim) * 20
-    moved = pool * rescale + shift
-    again = style_gap(moved[:32], moved[32:], *fit_style_frame(moved))
-    check(
-        "the style gap ignores per-channel units and offsets",
-        torch.allclose(gap, again, rtol=1e-3, atol=1e-3),
-        f"max diff {(gap - again).abs().max().item():.2e}",
-    )
-    check(
-        "a sample has no style gap to itself",
-        float(style_gap(policy, policy, centre, scale).max()) < 1e-3,
-    )
-    independent = gap.median().item()
-    check(
-        "two independent samples sit about sqrt(2 x blocks) apart",
-        abs(independent / (2 * len(VGG_BLOCKS)) ** 0.5 - 1.0) < 0.1,
-        f"median {independent:.3f} vs {(2 * len(VGG_BLOCKS)) ** 0.5:.3f}",
-    )
-
-    values = torch.tensor([0.0, 1.0, 2.0, 3.0, 8.0], requires_grad=True)
-    penalty = ceiling_penalty(values, 2.0, 0.1)
-    penalty.sum().backward()
-    values_grad = values.grad
-    assert values_grad is not None
-    check(
-        "below the tolerance the style tether gives no push",
-        abs(values_grad[0].item()) < 1e-4 and penalty[0].item() < 1e-4,
-        f"grad {values_grad[0].item():.2e}",
-    )
-    check(
-        "far above the tolerance the style tether is linear (slope +1)",
-        abs(values_grad[4].item() - 1.0) < 1e-3 and abs(penalty[4].item() - 6.0) < 1e-3,
-        f"grad {values_grad[4].item():.4f} penalty {penalty[4].item():.4f}",
-    )
-
-    latents = torch.randn(2, 4, requires_grad=True)
-    terms = dict(
-        double=(2 * latents).sum(-1),
-        frozen=torch.ones(2),
-    )
-    norms = term_latent_grads(terms, latents)
-    check(
-        "term gradients are measured at the latent, skipping terms without one",
-        set(norms) == {"double"} and abs((norms["double"] or 0.0) - 8**0.5) < 1e-5,
-        str(norms),
-    )
-
-    basin = torch.randn(10, dim) * units + offsets
-    base = [torch.randn(6, dim) * units + offsets for _ in range(3)]
-    with tempfile.TemporaryDirectory() as tmp:
-        os.makedirs(os.path.join(tmp, "eval"))
-        torch.save(
-            {"spaces": {"style": {"basin": basin.half(), "base": base}}},
-            os.path.join(tmp, "eval", "features.pt"),
-        )
-        loaded = load_style_frame(tmp)
-    expected = fit_style_frame(torch.cat([basin.half().float()] + base))
-    check(
-        "an eval's style frame is its basin and base rows, as the eval pools them",
-        all(torch.allclose(a, b) for a, b in zip(loaded, expected)),
     )
 
 
@@ -4452,13 +4300,12 @@ def main() -> int:
     test_chain_window()
     test_sampler_adapters()
     test_chain_blend_weights()
-    test_chain_teacher()
     test_chain_app_knobs()
     test_grad_window_coverage()
     test_sampling_chunk_mask()
     test_clip_by_exposure()
     test_rl_reward()
-    test_style_tether()
+    test_vgg_stats()
     test_probe()
     test_timeline()
 

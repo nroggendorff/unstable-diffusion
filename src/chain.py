@@ -1,7 +1,7 @@
 import os
 import weakref
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 from safetensors.torch import save_file
@@ -42,15 +42,6 @@ def normalize_grad(x: torch.Tensor, target_rms: float) -> torch.Tensor:
     if target_rms <= 0.0:
         return x
     return _NormalizeGrad.apply(x, target_rms)
-
-
-@dataclass
-class Teacher:
-    adapters: Sequence[str]
-    use_lora: bool
-    anchor_at: Callable
-    raw_guidance: Callable
-    losses: list = field(default_factory=list)
 
 
 @dataclass
@@ -265,7 +256,6 @@ def rollout_chain(
     adapters=ALL_SEGMENTS,
     timestep_at=None,
     attention_mask=None,
-    teacher: Teacher | None = None,
     positive_at: Callable | None = None,
     guide: ChainGuide | None = None,
     repel: ChainRepel | None = None,
@@ -319,29 +309,6 @@ def rollout_chain(
                 index,
                 repel,
             )
-
-        if teacher is not None and needs_grad:
-            teacher_anchor, teacher_pooled = teacher.anchor_at(index)
-            with torch.no_grad():
-                target = _unet_eps(
-                    pipe,
-                    x.detach(),
-                    timestep,
-                    torch.cat([teacher_anchor, step_positive]),
-                    torch.cat([teacher_pooled, step_pooled]),
-                    time_ids,
-                    sigma,
-                    teacher.raw_guidance(index),
-                    weights,
-                    teacher.use_lora,
-                    False,
-                    teacher.adapters,
-                    attention_mask,
-                    switch,
-                    index,
-                    repel,
-                )
-            teacher.losses.append((eps - target).pow(2).flatten(1).mean(1))
 
         if guide is not None:
             weight = early_weight(index, steps, guide.lo, guide.hi)

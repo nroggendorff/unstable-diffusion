@@ -75,20 +75,6 @@ class FeatureSpaces(torch.nn.Module):
         }
 
 
-class StyleStats(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.vgg = load_vgg_features()
-        self.requires_grad_(False)
-        self.eval()
-
-    def train(self, mode: bool = True):  # noqa: ARG002
-        return super().train(False)
-
-    def forward(self, pixels: torch.Tensor) -> torch.Tensor:
-        return vgg_stats(self.vgg, imagenet_normalize(pixels))
-
-
 def standardize(
     raw: torch.Tensor, center: torch.Tensor, scale: torch.Tensor, blocks
 ) -> torch.Tensor:

@@ -144,6 +144,3 @@ class ImageScorer(nn.Module):
 
     def adherence(self, embeds: torch.Tensor, text: torch.Tensor) -> torch.Tensor:
         return (embeds * text.unsqueeze(1)).sum(-1).mean(1)
-
-    def identity(self, embeds: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
-        return (embeds * reference).sum(-1).mean(1)
