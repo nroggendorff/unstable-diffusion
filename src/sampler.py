@@ -420,6 +420,56 @@ def particle_guidance(
         scheduler.step = original
 
 
+ANCESTRAL_SALT = 0xA2CE5
+
+
+def ancestral_sigmas(
+    sigma: float, sigma_next: float, eta: float
+) -> tuple[float, float]:
+    up = eta * sigma_next * (max(sigma**2 - sigma_next**2, 0.0) ** 0.5) / sigma
+    up = min(up, sigma_next)
+    return (sigma_next**2 - up**2) ** 0.5, up
+
+
+@contextlib.contextmanager
+def ancestral_noise(pipe, seeds: list[int], eta: float):
+    if eta <= 0.0:
+        yield
+        return
+
+    scheduler = pipe.scheduler
+    if not _epsilon_euler(scheduler):
+        raise ValueError(
+            "ancestral noise splits an epsilon Euler step and needs the pinned "
+            f"EulerDiscreteScheduler, not {type(scheduler).__name__}"
+        )
+    generators = [torch.Generator().manual_seed(s ^ ANCESTRAL_SALT) for s in seeds]
+    original = scheduler.step
+
+    def step(model_output, timestep, sample, *args, **kwargs):
+        index = int((scheduler.timesteps - timestep).abs().argmin().item())
+        sigma, sigma_next = scheduler.sigmas[index : index + 2].tolist()
+        down, up = ancestral_sigmas(sigma, sigma_next, eta)
+        result = original(model_output, timestep, sample, *args, **kwargs)
+        if up == 0.0:
+            return result
+        noise = torch.cat(
+            [torch.randn((1, *sample.shape[1:]), generator=g) for g in generators]
+        ).to(sample.device)
+        moved = sample.float() + (down - sigma) * model_output.float() + up * noise
+        moved = moved.to(model_output.dtype)
+        if isinstance(result, tuple):
+            return (moved, *result[1:])
+        result.prev_sample = moved
+        return result
+
+    scheduler.step = step
+    try:
+        yield
+    finally:
+        scheduler.step = original
+
+
 TF_SITE = "up_blocks.0.upsamplers.0"
 TF_DIRECTIONS = 8
 TF_BAND = 2.0
@@ -704,6 +754,7 @@ def anchor_generate(
     tr_lo: float = TR_LO,
     tr_preserve: bool = False,
     tr_sites: str = "all",
+    eta: float = 0.0,
 ):
     batch = len(seeds)
     last_step = num_inference_steps - 1
@@ -776,6 +827,7 @@ def anchor_generate(
     try:
         with (
             lie_about_noise(pipe, offset, gamma),
+            ancestral_noise(pipe, seeds, eta),
             particle_guidance(
                 pipe, num_inference_steps, pg_strength, pg_lo, pg_hi, pg_space
             ),

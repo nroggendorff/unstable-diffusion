@@ -124,6 +124,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pg_lo", type=float, default=PG_LO)
     parser.add_argument("--pg_hi", type=float, default=PG_HI)
     parser.add_argument("--pg_space", choices=PG_SPACES, default="latent")
+    parser.add_argument("--eta", type=float, default=0.0)
     parser.add_argument("--tf_steps", type=str, default="")
     parser.add_argument("--tf_band", type=float, default=TF_BAND)
     parser.add_argument("--tf_directions", type=int, default=TF_DIRECTIONS)
@@ -679,6 +680,7 @@ def main():
                 pg_lo=args.pg_lo,
                 pg_hi=args.pg_hi,
                 pg_space=args.pg_space,
+                eta=args.eta,
                 **shared,
             )
             directions = None

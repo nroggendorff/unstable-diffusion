@@ -107,6 +107,7 @@ from .rl import (
 )
 from .sampler import (
     ALL_SEGMENTS,
+    ANCESTRAL_SALT,
     COND_HI,
     COND_LO,
     COND_NOISE_SALT,
@@ -120,6 +121,8 @@ from .sampler import (
     TR_PARALLEL,
     TR_SITES,
     adapter_weights,
+    ancestral_noise,
+    ancestral_sigmas,
     cond_noise_plan,
     density_correct,
     deterministic_grad,
@@ -1625,6 +1628,121 @@ def test_particle_guidance():
     except ValueError:
         refused = True
     check("an unknown feature space is refused", refused)
+
+
+def test_ancestral_noise():
+    from diffusers import DDPMScheduler, EulerAncestralDiscreteScheduler
+
+    print("\n--- sampler: ancestral noise (Euler a) ---")
+    steps = NUM_INFERENCE_STEPS
+    seeds = [3, 4, 5]
+    torch.manual_seed(0)
+    weight = 0.1 * torch.randn(4, 4, 3, 3)
+    start = 14.0 * torch.randn(3, 4, 16, 24)
+
+    def toy_eps(sample, sigma):
+        scaled = sample / (sigma**2 + 1) ** 0.5
+        return torch.tanh(torch.nn.functional.conv2d(scaled, weight, padding=1))
+
+    def run(scheduler, sample, step):
+        for t, sigma in zip(scheduler.timesteps, scheduler.sigmas):
+            sample = step(toy_eps(sample, sigma), t, sample)
+        return sample
+
+    def ours(rows, eta):
+        scheduler = _euler_30()
+        with ancestral_noise(
+            SimpleNamespace(scheduler=scheduler), [seeds[r] for r in rows], eta
+        ):
+            return run(
+                scheduler,
+                start[rows],
+                lambda eps, t, x: scheduler.step(eps, t, x, return_dict=False)[0],
+            )
+
+    official: Any = EulerAncestralDiscreteScheduler.from_config(_euler_30().config)
+    official.set_timesteps(steps)
+    generators = [torch.Generator().manual_seed(s ^ ANCESTRAL_SALT) for s in seeds]
+    reference = run(
+        official,
+        start,
+        lambda eps, t, x: official.step(
+            eps, t, x, generator=generators, return_dict=False
+        )[0],
+    )
+    euler_a = ours([0, 1, 2], 1.0)
+    gap = (euler_a - reference).abs().max().item()
+    check(
+        "eta 1 is diffusers' EulerAncestralDiscreteScheduler over all 30 steps",
+        gap < 1e-3,
+        f"max err {gap:.1e}",
+    )
+    alone = ours([1], 1.0)
+    check(
+        "a seed's noise does not depend on its batch partners",
+        torch.allclose(alone[0], euler_a[1], atol=1e-5),
+    )
+    plain = _euler_30()
+    deterministic = run(
+        plain, start, lambda eps, t, x: plain.step(eps, t, x, return_dict=False)[0]
+    )
+    check(
+        "eta 0 is plain Euler and eta 1 is not",
+        torch.equal(ours([0, 1, 2], 0.0), deterministic)
+        and not torch.allclose(euler_a, deterministic, atol=1e-1),
+    )
+
+    sigmas = _euler_30().sigmas.tolist()
+    splits = [
+        (b, *ancestral_sigmas(a, b, eta))
+        for eta in (0.3, 1.0, 2.0)
+        for a, b in zip(sigmas, sigmas[1:])
+    ]
+    check(
+        "the kept and fresh noise always add up to the next step's noise level",
+        all(abs(d**2 + u**2 - b**2) <= 1e-6 * max(b**2, 1.0) for b, d, u in splits)
+        and all(0.0 <= u <= b for b, _, u in splits),
+    )
+
+    eps = torch.randn(3, 4, 16, 24)
+    traced, guided = _euler_30(), _euler_30()
+    first = traced.timesteps[0]
+    with particle_guidance(SimpleNamespace(scheduler=guided), steps, 0.3, 0.5, 0.75):
+        _, guided_x0 = guided.step(eps, first, start, return_dict=False)
+    pipe = SimpleNamespace(scheduler=traced)
+    with (
+        ancestral_noise(pipe, seeds, 1.0),
+        particle_guidance(pipe, steps, 0.3, 0.5, 0.75),
+    ):
+        moved, x0 = traced.step(eps, first, start, return_dict=False)
+    down, up = ancestral_sigmas(sigmas[0], sigmas[1], 1.0)
+    noise = torch.cat(
+        [
+            torch.randn(
+                (1, 4, 16, 24),
+                generator=torch.Generator().manual_seed(s ^ ANCESTRAL_SALT),
+            )
+            for s in seeds
+        ]
+    )
+    expected = guided_x0 + down * (start - guided_x0) / sigmas[0] + up * noise
+    check(
+        "under particle guidance the step follows the pushed x0 estimate",
+        torch.equal(x0, guided_x0) and torch.allclose(moved, expected, atol=1e-3),
+        f"max err {(moved - expected).abs().max().item():.1e}",
+    )
+    check(
+        "the scheduler's own step is back after both wrappers",
+        getattr(traced.step, "__func__", None) is type(traced).step,
+    )
+
+    try:
+        with ancestral_noise(SimpleNamespace(scheduler=DDPMScheduler()), seeds, 1.0):
+            pass
+        refused = False
+    except ValueError:
+        refused = True
+    check("a scheduler that is not epsilon Euler is refused", refused)
 
 
 def test_lora_resume():
@@ -4305,6 +4423,7 @@ def main() -> int:
     test_sampler_parity()
     test_cond_noise()
     test_particle_guidance()
+    test_ancestral_noise()
     test_rediverse_tf()
     test_token_repel()
     test_eval_metrics()

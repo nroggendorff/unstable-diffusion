@@ -205,6 +205,7 @@ def _sampling(args) -> dict:
         pg_space=args.pg_space,
         tr_delta=args.tr_delta,
         tr_sites=args.tr_sites,
+        eta=args.eta,
     )
 
 
@@ -627,6 +628,7 @@ def _parser() -> argparse.ArgumentParser:
     sample.add_argument("--pg_space", choices=PG_SPACES, default="latent")
     sample.add_argument("--tr_delta", type=float, default=0.0)
     sample.add_argument("--tr_sites", choices=list(TR_SITES), default="all")
+    sample.add_argument("--eta", type=float, default=0.0)
     sample.add_argument("--negative_prompt", type=str, default=NEGATIVE_PROMPT)
 
     train = modes.add_parser("train", allow_abbrev=False)
