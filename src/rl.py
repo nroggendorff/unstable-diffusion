@@ -55,10 +55,6 @@ BUCKETS = [(1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216)]
 
 LAION_QUALITY_FLOOR = 5.0
 
-ROLLOUT_NEGATIVE = "photorealistic, realistic, 3d, " + NEGATIVE_PROMPT.replace(
-    "4koma, ", ""
-).replace("english text, ", "")
-
 PRESETS = [
     dict(
         guidance=6.0,
@@ -399,7 +395,6 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--num_inference_steps", type=int, default=NUM_INFERENCE_STEPS)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--negative_prompt", type=str, default=ROLLOUT_NEGATIVE)
     parser.add_argument("--preset_prob", type=float, default=0.5)
     parser.add_argument(
         "--settings", choices=["rl", "app", "space", "presets"], default="rl"
@@ -554,11 +549,7 @@ class QualityRL:
         with self.parked.on_device() if self.parked else contextlib.nullcontext():
             positive, pooled, negative, negative_pooled, chunk_mask = (
                 encode_for_sampling_masked(
-                    prompts,
-                    args.negative_prompt,
-                    self.encoders,
-                    self.tokenizers,
-                    DEVICE,
+                    prompts, NEGATIVE_PROMPT, self.encoders, self.tokenizers, DEVICE
                 )
             )
         positive, pooled = positive.to(DEVICE), pooled.to(DEVICE)
